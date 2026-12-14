@@ -4,10 +4,12 @@
 # is the single most reliable way to ship a paper that gets desk-rejected.
 
 project:
-  name: "paper-writing"
-  target_venue: "RSS 2027"   # Stage 1 extended abstract 2026-12-04 23:59 AoE; Stage 2 full paper 2027-04-16 23:59 AoE (https://roboticsconference.org/information/cfp/, verified 2026-10-28)
+  name: "paper-writing (TouchBED, paper 1 — ARCHIVED)"
+  status: "archived"         # 2026-12-14 Plan A owner decision: frozen at v6 (Stage 20 gate 5.2/10); do NOT start v7 or spend compute. Active work moved to papers/p2/ (CertGrip 2.0).
+  target_venue: "Archived (RSS 2027 Stage 1 2026-12-04 passed; optional 4-page workshop note on C4 only if explicitly requested)"
   topic: "Amortized, non-myopic active tactile localization: learning touch-selection policies that maximize the expected information gain about an object's pose and identity from sparse contacts"
   initialised: "2026-10-28T07:56:44Z"
+  archived_at: "2026-12-14"
 
 # ─── Compute & resource red lines ─────────────────────────────────────────────
 compute:

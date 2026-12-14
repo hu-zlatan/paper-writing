@@ -4,27 +4,46 @@
 # is the single most reliable way to ship a paper that gets desk-rejected.
 
 project:
-  name: "CertGrip (paper 2, papers/p2/)"
-  target_venue: "RSS 2027"   # Stage 1 extended abstract 2026-12-04 23:59 AoE; Stage 2 full paper 2027-04-16 23:59 AoE (https://roboticsconference.org/information/cfp/, verified for paper 1 on 2026-10-28 / 2026-11-06; re-check before stage 3). Fallbacks once posted: ICML 2027, CoRL 2027, NeurIPS 2027 (not posted on 2026-11-08)
-  topic: "Distribution-free risk control for minimal-force tactile grip regulation: calibrating a learned minimal-no-slip-force predictor with (adaptive) conformal prediction so that the slip rate is provably <= alpha while grip force stays close to the per-grasp minimum"
+  name: "CertGrip 2.0 (paper 2, papers/p2/)"
+  status: "active"           # 2026-12-14 Plan A owner decision: sole active paper; PIVOT from v4 to CertGrip 2.0 (Stage 8/9 redesign)
+  target_venue: "CoRL 2027"  # CoRL 2026 paper deadline was 2026-05-28 (8 pages main text incl. Limitations; CoRL 2027 CFP TBA — verify official dates & LLM policy once posted). Fallbacks: IEEE RA-L (rolling, 6+2 pages), TMLR (rolling).
+  fallback_venues:
+    - "IEEE RA-L"            # rolling, 6 pages (+2 extra pages max)
+    - "TMLR"                 # rolling, no strict page cap
+  topic: "Uncertainty-aware visual friction priors and selective visuotactile probing with risk-stratified, replay-free online conformal slip-risk control under adaptive fragility-aware grasping"
   initialised: "2026-11-08"
+  pivoted_v2_at: "2026-12-14"
 
 # ─── Compute & resource red lines ─────────────────────────────────────────────
 compute:
-  # CRITICAL — every experiment script MUST start with a 5-minute pilot run that
-  # extrapolates a TIME_ESTIMATE before scaling up. Do not relax this.
+  # CRITICAL — every experiment script (CPU and GPU) MUST start with a <= 5-minute
+  # pilot run that extrapolates a TIME_ESTIMATE (and estimated Colab CUs for GPU jobs)
+  # before scaling up. Do not relax this.
   pilot_required: true
   pilot_max_minutes: 5
 
-  # Wall-clock budgets. The time_guard utility (scripts/time_guard.py) will halt
-  # any single run that exceeds budget_per_run_minutes and save a partial result.
+  # CPU budgets (sandbox + GitHub Actions free runners: stats, bootstrap, tests, plotting, light sim).
   budget_per_run_minutes: 30
-  budget_total_hours: 12
+  budget_total_hours: 12        # parallel runner wall-clock budget per experiment wave
 
-  # If a single full run would take more than this, the pipeline must downscale
-  # automatically (smaller dataset, shorter horizon, fewer seeds) rather than
-  # silently exceed the budget.
+  # If a single full CPU run would take more than this, shard on Actions or offload to Colab GPU.
   downscale_threshold_minutes: 45
+
+  # GPU budgets (Google Colab via owner's Google AI Pro subscription, updated 2026-12-14).
+  # Unused CUs roll over with 90-day expiry; idle sessions still burn CUs.
+  gpu_colab:
+    enabled: true
+    subscription: "Google AI Pro"
+    initial_balance_cu: 419.57        # as of 2026-12-14
+    monthly_refresh_cu: 200           # 90-day rolling expiration
+    default_gpu: "L4"                 # 24 GB VRAM, ~1.5-1.8 CU/hr (best CU ROI)
+    heavy_gpu: "A100"                 # 40/80 GB VRAM, ~5.3-8.9 CU/hr (use only if >4x faster than L4)
+    max_cu_per_pilot: 3               # hard cap for any pilot / sanity check
+    max_cu_per_run: 20                # hard cap per single Colab session / sweep
+    max_cu_per_cycle: 120             # hard cap for a full CertGrip 2.0 experimental cycle
+    require_cpu_smoke_test_first: true  # pass CPU/mock-data unit & shape tests before asking owner to run Colab
+    require_auto_unassign: true       # every Colab notebook MUST call runtime.unassign() in a finally block
+    require_drive_or_git_sync: true   # persist checkpoints, configs, commit SHA and JSON logs off /content
 
 # ─── Literature & citation red lines ──────────────────────────────────────────
 literature:
@@ -36,7 +55,7 @@ literature:
     - semanticscholar
     - arxiv
   # CRITICAL — every cited paper must have a verifiable record (DOI or arXiv ID
-  # or OpenAlex/S2 ID). Hallucinated citations are caught at stage 23.
+  # or OpenAlex/S2 ID). Hallucinated citations are caught at stage 23 (and CoRL checks refs via GPTZero).
   hallucination_check: strict
 
 # ─── Authenticity red lines ───────────────────────────────────────────────────
@@ -60,8 +79,13 @@ writing:
     experiments: 600
     results: 500
   total_words_floor: 4000
-  pages_target: 8              # RSS 2027 Stage 2: 8 pages max excluding references
-  pages_extended_abstract: 5   # RSS 2027 Stage 1: 6 pages max = 5 content + 1 references, no supplementary
+  # Anti-bloat / readability caps (lessons from v1-v4 defensive writing):
+  total_words_ceiling: 7500     # keep main body concise and punchy; move secondary/ablation tables to Appendix
+  max_limitations_items: 8      # state each caveat ONCE in Limitations (CoRL counts Limitations inside the 8-page limit)
+  state_each_caveat_once: true  # no verbatim repetition of caveats across Abstract, Intro, Results, Discussion, Conclusion
+  prose_sig_figs: 3             # 2-3 significant figures in prose (exact precision stays in JSON/tables)
+  pages_target: 8               # CoRL initial submission: 8 pages main paper incl. Limitations (excl. ack, refs, appendix); RA-L fallback: 6+2 pages
+  pages_extended_abstract: null # RSS 2027 Stage 1 (2026-12-04) passed; N/A for CoRL 2027
 
 # ─── Evidence-relevance audit (stage 23) ──────────────────────────────────────
 citation_audit:
@@ -91,9 +115,14 @@ numpy:
 
 # ─── Loop / decision behaviour ────────────────────────────────────────────────
 loops:
-  max_refine_cycles: 3        # stage 13 ↔ 14 ↔ 15 (paper 2 starts at the default; the owner raised paper 1 to 4 on 2026-11-06)
-  max_revision_cycles: 3      # stage 19 ↔ 20
+  max_refine_cycles: 3           # stage 13 ↔ 14 ↔ 15 (fresh budget of 3 cycles for CertGrip 2.0 after Pivot to Stage 8)
+  max_revision_cycles: 3         # stage 19 ↔ 20
   max_external_review_cycles: 3  # stage 24 ↔ 25
+  # Anti-stagnation rule (2026-12-14): if 2 consecutive Stage 20 gates score < 7.0
+  # with < 0.5 improvement, STOP statistical REFINE patching and PIVOT (Stage 8/9) or escalate.
+  pivot_on_stagnant_gate: true
+  stagnant_gate_floor: 7.0
+  stagnant_gate_min_delta: 0.5
   # When any of the above hits its cap without converging, escalate to the user
   # rather than spinning silently.
   escalate_on_cap_hit: true
