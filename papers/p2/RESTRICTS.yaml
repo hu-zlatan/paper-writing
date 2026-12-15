@@ -1,0 +1,146 @@
+# RESTRICTS.yaml — pipeline-wide constraint configuration
+# Loaded by every stage. Edit this file to tighten / loosen the pipeline's red lines.
+# Anything marked CRITICAL must not be relaxed below the floor — relaxing CRITICAL constraints
+# is the single most reliable way to ship a paper that gets desk-rejected.
+
+project:
+  name: "CertGrip 2.0 (paper 2, papers/p2/)"
+  status: "active"           # 2026-12-14 Plan A owner decision: sole active paper; PIVOT from v4 to CertGrip 2.0 (Stage 8/9 redesign)
+  target_venue: "CoRL 2027"  # CoRL 2026 paper deadline was 2026-05-28 (8 pages main text incl. Limitations; CoRL 2027 CFP TBA — verify official dates & LLM policy once posted). Fallbacks: IEEE RA-L (rolling, 6+2 pages), TMLR (rolling).
+  fallback_venues:
+    - "IEEE RA-L"            # rolling, 6 pages (+2 extra pages max)
+    - "TMLR"                 # rolling, no strict page cap
+  topic: "Uncertainty-aware visual friction priors and selective visuotactile probing with risk-stratified, replay-free online conformal slip-risk control under adaptive fragility-aware grasping"
+  initialised: "2026-11-08"
+  pivoted_v2_at: "2026-12-14"
+
+# ─── Compute & resource red lines ─────────────────────────────────────────────
+compute:
+  # CRITICAL — every experiment script (CPU and GPU) MUST start with a <= 5-minute
+  # pilot run that extrapolates a TIME_ESTIMATE (and estimated Colab CUs for GPU jobs)
+  # before scaling up. Do not relax this.
+  pilot_required: true
+  pilot_max_minutes: 5
+
+  # CPU budgets (sandbox + GitHub Actions free runners: stats, bootstrap, tests, plotting, light sim).
+  budget_per_run_minutes: 30
+  budget_total_hours: 12        # parallel runner wall-clock budget per experiment wave
+
+  # If a single full CPU run would take more than this, shard on Actions or offload to Colab GPU.
+  downscale_threshold_minutes: 45
+
+  # GPU budgets (Google Colab via owner's Google AI Pro subscription, updated 2026-12-14).
+  # Unused CUs roll over with 90-day expiry; idle sessions still burn CUs.
+  gpu_colab:
+    enabled: true
+    subscription: "Google AI Pro"
+    initial_balance_cu: 419.57        # as of 2026-12-14
+    monthly_refresh_cu: 200           # 90-day rolling expiration
+    default_gpu: "L4"                 # 24 GB VRAM, ~1.5-1.8 CU/hr (best CU ROI)
+    heavy_gpu: "A100"                 # 40/80 GB VRAM, ~5.3-8.9 CU/hr (use only if >4x faster than L4)
+    max_cu_per_pilot: 3               # hard cap for any pilot / sanity check
+    max_cu_per_run: 20                # hard cap per single Colab session / sweep
+    max_cu_per_cycle: 120             # hard cap for a full CertGrip 2.0 experimental cycle
+    require_cpu_smoke_test_first: true  # pass CPU/mock-data unit & shape tests before asking owner to run Colab
+    require_auto_unassign: true       # every Colab notebook MUST call runtime.unassign() in a finally block
+    require_drive_or_git_sync: true   # persist checkpoints, configs, commit SHA and JSON logs off /content
+
+# ─── Literature & citation red lines ──────────────────────────────────────────
+literature:
+  year_cutoff: 2018             # only cite work from this year forward unless seminal
+  min_papers_after_screen: 20   # stage 5 gate fails below this floor
+  min_seed_papers: 5            # stage 4 must surface at least this many seed papers
+  preferred_apis:
+    - openalex
+    - semanticscholar
+    - arxiv
+  # CRITICAL — every cited paper must have a verifiable record (DOI or arXiv ID
+  # or OpenAlex/S2 ID). Hallucinated citations are caught at stage 23 (and CoRL checks refs via GPTZero).
+  hallucination_check: strict
+
+# ─── Authenticity red lines ───────────────────────────────────────────────────
+authenticity:
+  # CRITICAL — none of these may be relaxed. Violations are paper-killers.
+  forbid_fabricated_results: true        # no made-up numbers
+  forbid_unsupported_claims: true        # every claim cites evidence in /results
+  require_methodology_evidence_match: true  # paper claims must match what code did
+  trial_count_must_match_paper: true     # if paper says N trials, code must run N
+
+# ─── Top-conference writing red lines ─────────────────────────────────────────
+writing:
+  # Quality threshold for the stage 20 gate (1–10 scale).
+  quality_threshold: 7.5
+  # Minimum word counts per section. Floors, not targets.
+  section_floors:
+    abstract: 150
+    introduction: 700
+    related_work: 500
+    method: 800
+    experiments: 600
+    results: 500
+  total_words_floor: 4000
+  # Anti-bloat / readability caps (lessons from v1-v4 defensive writing):
+  total_words_ceiling: 7500     # keep main body concise and punchy; move secondary/ablation tables to Appendix
+  max_limitations_items: 8      # state each caveat ONCE in Limitations (CoRL counts Limitations inside the 8-page limit)
+  state_each_caveat_once: true  # no verbatim repetition of caveats across Abstract, Intro, Results, Discussion, Conclusion
+  prose_sig_figs: 3             # 2-3 significant figures in prose (exact precision stays in JSON/tables)
+  pages_target: 8               # CoRL initial submission: 8 pages main paper incl. Limitations (excl. ack, refs, appendix); RA-L fallback: 6+2 pages
+  pages_extended_abstract: null # RSS 2027 Stage 1 (2026-12-04) passed; N/A for CoRL 2027
+
+# ─── Evidence-relevance audit (stage 23) ──────────────────────────────────────
+citation_audit:
+  green_flag_required: true
+  zero_red_flags_to_pass: true   # any 🔴 red flag forces loop → stage 19
+
+# ─── NumPy 2.x compatibility ──────────────────────────────────────────────────
+numpy:
+  version_min: "2.0"
+  # scripts/check_numpy2_compat.py runs at every code-generation and refinement step.
+  enforce_compat_check: true
+  forbidden_aliases:
+    - np.bool
+    - np.int
+    - np.float
+    - np.object
+    - np.str
+    - np.long
+    - np.complex
+  removed_apis_must_replace:
+    np.trapz: np.trapezoid
+    np.in1d: np.isin
+    np.alltrue: np.all
+    np.sometrue: np.any
+    np.product: np.prod
+    np.cumproduct: np.cumprod
+
+# ─── Loop / decision behaviour ────────────────────────────────────────────────
+loops:
+  max_refine_cycles: 3           # stage 13 ↔ 14 ↔ 15 (fresh budget of 3 cycles for CertGrip 2.0 after Pivot to Stage 8)
+  max_revision_cycles: 3         # stage 19 ↔ 20
+  max_external_review_cycles: 3  # stage 24 ↔ 25
+  # Anti-stagnation rule (2026-12-14): if 2 consecutive Stage 20 gates score < 7.0
+  # with < 0.5 improvement, STOP statistical REFINE patching and PIVOT (Stage 8/9) or escalate.
+  pivot_on_stagnant_gate: true
+  stagnant_gate_floor: 7.0
+  stagnant_gate_min_delta: 0.5
+  # When any of the above hits its cap without converging, escalate to the user
+  # rather than spinning silently.
+  escalate_on_cap_hit: true
+
+# ─── Model tier defaults ──────────────────────────────────────────────────────
+# Scheduled runs pick subagent models through the Agent tool's `model` option.
+models:
+  default: "session model"
+  weak_ok: "haiku"                     # for high-volume, low-stakes subagent calls
+  strongest_required: "opus"           # for stages 8, 14, 17, 18, 19, 24, 25
+
+# ─── Tool credentials ─────────────────────────────────────────────────────────
+# Scheduled cloud runs have none of these environment variables: use WebSearch /
+# WebFetch and GitHub Actions instead (AUTOPILOT.md §3). If the owner adds keys
+# later, they go into GitHub Actions secrets under these names, never into the repo.
+tools:
+  anthropic_api_key_env: "ANTHROPIC_API_KEY"
+  openai_api_key_env: "OPENAI_API_KEY"
+  tavily_api_key_env: "TAVILY_API_KEY"
+  semanticscholar_api_key_env: "S2_API_KEY"
+  kaggle_credentials_env: "KAGGLE_CONFIG_DIR"

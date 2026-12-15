@@ -1,0 +1,147 @@
+{
+ "purpose": "p2 amendment 10 A7 integrated force / break-even (descriptive, point values, 08c CRC test split)",
+ "shared_phases_Ns": 31.044802321688124,
+ "probe_phases_Ns": 17.964802321688122,
+ "arms": {
+  "full_rd@0.0#0": {
+   "integrated_Ns": {
+    "1": 36.96325960990241,
+    "5": 60.63708876275955,
+    "30": 208.5985209681167
+   },
+   "hold_saving_vs_CSF1_N": 1.688022284642857,
+   "break_even_T_s_probe_phases": 10.642514903462322,
+   "break_even_T_s_all_phases": 18.391227772361088
+  },
+  "full_rd@0.1#0": {
+   "integrated_Ns": {
+    "1": 37.24534606704527,
+    "5": 62.04752104847384,
+    "30": 217.06111468240243
+   },
+   "hold_saving_vs_CSF1_N": 1.4059358274999987,
+   "break_even_T_s_probe_phases": 12.777825253683664,
+   "break_even_T_s_all_phases": 22.081237076724367
+  },
+  "full_rd@0.2#0": {
+   "integrated_Ns": {
+    "1": 37.56627679347384,
+    "5": 63.652174680616696,
+    "30": 226.68903647525957
+   },
+   "hold_saving_vs_CSF1_N": 1.0850051010714283,
+   "break_even_T_s_probe_phases": 16.55734365114792,
+   "break_even_T_s_all_phases": 28.612586513217117
+  },
+  "full_rd@0.4#0": {
+   "integrated_Ns": {
+    "1": 38.25447406847384,
+    "5": 67.09316105561669,
+    "30": 247.3349547252596
+   },
+   "hold_saving_vs_CSF1_N": 0.39680782607142717,
+   "break_even_T_s_probe_phases": 45.27330647570035,
+   "break_even_T_s_all_phases": 78.23636602394006
+  },
+  "full_rd@0.2#1": {
+   "integrated_Ns": {
+    "1": 37.529322372045264,
+    "5": 63.467402573473834,
+    "30": 225.5804038324024
+   },
+   "hold_saving_vs_CSF1_N": 1.1219595225,
+   "break_even_T_s_probe_phases": 16.01198792061424,
+   "break_even_T_s_all_phases": 27.6701625139851
+  },
+  "full_rd@0.2#2": {
+   "integrated_Ns": {
+    "1": 37.65286822883098,
+    "5": 64.08513185740242,
+    "30": 229.28677953597384
+   },
+   "hold_saving_vs_CSF1_N": 0.9984136657142857,
+   "break_even_T_s_probe_phases": 17.993345783018437,
+   "break_even_T_s_all_phases": 31.09412800302371
+  },
+  "full_rd@0.2#3": {
+   "integrated_Ns": {
+    "1": 37.63190167097384,
+    "5": 63.98029906811669,
+    "30": 228.65778280025955
+   },
+   "hold_saving_vs_CSF1_N": 1.0193802235714289,
+   "break_even_T_s_probe_phases": 17.623259610381595,
+   "break_even_T_s_all_phases": 30.454585643148675
+  },
+  "full_rd@0.2#4": {
+   "integrated_Ns": {
+    "1": 37.466517885616696,
+    "5": 63.15338014133098,
+    "30": 223.69626923954525
+   },
+   "hold_saving_vs_CSF1_N": 1.1847640089285711,
+   "break_even_T_s_probe_phases": 15.1631904635037,
+   "break_even_T_s_all_phases": 26.20336378192579
+  },
+  "CSF-1": {
+   "integrated_Ns": {
+    "1": 38.651281894545264,
+    "5": 69.07720018597384,
+    "30": 259.2391895074024
+   },
+   "hold_saving_vs_CSF1_N": 0.0,
+   "break_even_T_s_probe_phases": null,
+   "break_even_T_s_all_phases": null
+  },
+  "CSF-muhat@0.0": {
+   "integrated_Ns": {
+    "1": 37.38903078383098,
+    "5": 62.76594463240241,
+    "30": 221.37165618597385
+   },
+   "hold_saving_vs_CSF1_N": 1.2622511107142849,
+   "break_even_T_s_probe_phases": 14.232352159723725,
+   "break_even_T_s_all_phases": 24.594791050823822
+  },
+  "CSF-muhat@0.1": {
+   "integrated_Ns": {
+    "1": 37.54515065883098,
+    "5": 63.5465440074024,
+    "30": 226.05525243597384
+   },
+   "hold_saving_vs_CSF1_N": 1.1061312357142858,
+   "break_even_T_s_probe_phases": 16.241112936375334,
+   "break_even_T_s_all_phases": 28.066111252740185
+  },
+  "CSF-muhat@0.2": {
+   "integrated_Ns": {
+    "1": 38.10678943597384,
+    "5": 66.35473789311669,
+    "30": 242.90441575025955
+   },
+   "hold_saving_vs_CSF1_N": 0.5444924585714279,
+   "break_even_T_s_probe_phases": 32.993666007463084,
+   "break_even_T_s_all_phases": 57.01603728936787
+  },
+  "CSF-muhat@0.4": {
+   "integrated_Ns": {
+    "1": 40.486688704902406,
+    "5": 78.25423423775955,
+    "30": 314.30139381811665
+   },
+   "hold_saving_vs_CSF1_N": -1.835406810357143,
+   "break_even_T_s_probe_phases": null,
+   "break_even_T_s_all_phases": null
+  },
+  "P_onset@0.2#0": {
+   "integrated_Ns": {
+    "1": 37.56378661240241,
+    "5": 63.639723775259554,
+    "30": 226.6143310431167
+   },
+   "hold_saving_vs_CSF1_N": 1.0874952821428563,
+   "break_even_T_s_probe_phases": 16.519430122298424,
+   "break_even_T_s_all_phases": 28.547068508210774
+  }
+ }
+}
