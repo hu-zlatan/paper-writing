@@ -1,5 +1,10 @@
 # paper-writing
 
+> **Current Status (2026-12-14 / Plan A):**
+> - **Root (`TouchBED`, v6)**: **Archived / Frozen** (no v7; kept read-only for full provenance).
+> - **Active Project (`papers/p2/`, `CertGrip 2.0`)**: Sole active paper targeting **CoRL 2027** (fallbacks: IEEE RA-L / TMLR), running on hybrid CPU (GitHub Actions) + GPU (Colab). See [`AUTOPILOT.md`](AUTOPILOT.md) and [`papers/p2/RESTRICTS.yaml`](papers/p2/RESTRICTS.yaml).
+> - **Lightweight Import Branch (`lite-import`)**: Single-commit orphan branch (< 10 MB, < 400 files) containing core governance + `papers/p2/` source/docs/v4 manuscript/summaries for external tools; refresh via `bash pipeline/scripts/sync_lite_import.sh --push`.
+
 An experiment in autonomous research: every 6 hours, Claude (Anthropic's AI model) advances a 25-stage research pipeline on this repository — choosing a topic, reviewing the literature, writing and running experiments, analysing results and drafting a paper — aiming for the standard of a top AI conference submission.
 
 一个自主科研实验：Claude 每 6 小时在这个仓库上推进一次 25 阶段的科研流水线——选题、文献调研、写代码跑实验、分析结果、撰写论文，目标是达到 AI 顶会的投稿水平。

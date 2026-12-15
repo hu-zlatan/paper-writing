@@ -41,3 +41,27 @@ paper/mypaper/*.synctex.gz
 # v5 label / DAgger shards, student and RL weights are the training data and models of record (amendment v5.0);
 # they were dropped by the *.npz rule in the first v5 dispatch (run 30 found this) and are regenerated
 !results/v5/**/*.npz
+
+# ─── Hygiene hardening (2026-12-15, applies to future additions only) ─────────
+# Shared logs, LaTeX build artifacts & Jupyter/Colab checkpoints
+**/logs/*.log
+.ipynb_checkpoints/
+paper/mypaper/*.fls
+paper/mypaper/*.fdb_latexmk
+
+# papers/p2/ (CertGrip 2.0): keep code/docs/summaries, ignore raw data/shards/logs/build artifacts
+papers/p2/data/*
+!papers/p2/data/.gitkeep
+!papers/p2/data/README.md
+!papers/p2/data/fixtures/
+papers/p2/results/**/raw/
+papers/p2/results/**/checkpoints/
+papers/p2/results/**/*.jsonl
+papers/p2/paper/mypaper/*.aux
+papers/p2/paper/mypaper/*.log
+papers/p2/paper/mypaper/*.out
+papers/p2/paper/mypaper/*.bbl
+papers/p2/paper/mypaper/*.blg
+papers/p2/paper/mypaper/*.fls
+papers/p2/paper/mypaper/*.fdb_latexmk
+papers/p2/paper/mypaper/*.synctex.gz
