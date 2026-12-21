@@ -1075,3 +1075,10 @@ Run order when both papers are active: AUTOPILOT §7.
   - `code/requirements_colab.txt`, `data/README.md`, `docs/07_hypotheses_v2.md`, `docs/08_experiment_plan_v2.yaml`.
 - **Legacy v1–v4 preservation:** zero modifications to `code/certgrip/*.py`, `code/requirements.txt`, `.github/workflows/experiments.yml`, `results/v1..v4/`, or existing 13 `tests/` files.
 - **Next:** Wave 2 (`vision_prior.py`, `real_data.py`, `run_v2_experiments.py`, `colab/01_pilot_l4_5min.ipynb`, `colab/02_full_certgrip2_l4.ipynb`).
+
+## PIVOT — CertGrip 2.0 (v4 -> v5, CoRL 2027) — Wave 2 GPU Vision Prior, Real Datasets & Colab L4 Pipeline
+
+- **Date:** 2026-12-21 (following Wave 1+1.1+1.2 green merge `6172a339` / `lite-import` `60fc0915`).
+- **Scope:** Added `code/certgrip/v2/vision_prior.py` (frozen ResNet-18 512-d RGB + 12-d Depth geometry -> 5-seed heteroscedastic MLP with per-seed & ensemble val calibration and pure-NumPy inference export), `code/certgrip/v2/real_data.py` (NumPy 2.x compat unpickler, Sparsh/TacBench `sigma_real` bootstrap calibration, Zenha IROS 2021 UR5 HDF5 schema inspection + replay-free online eval), `code/run_v2_experiments.py` (7-stage CLI with JSONL checkpoint resumption & multiprocessing), `code/tests/test_v2_wave2.py` (7 offline CPU tests), `colab/01_pilot_l4_5min.ipynb` (<= 3 CU), `colab/02_full_certgrip2_l4.ipynb` (<= 20 CU), and `colab/README.md`.
+- **Protocol Sync:** Updated `docs/08_experiment_plan_v2.yaml` to `version: "2.0.1"` aligning `lam_init: 1.80`, `conflict_z_thresh: 1.25`, `crush_consec_steps: 5`, and `524-d` RGB-D feature concat.
+- **Next:** Run Gate W2-CPU (`check_numpy2_compat.py` + `pytest -v tests/test_v2_wave2.py` + `pytest -q tests/`), push `main` & `origin/lite-import`, then execute `01_pilot_l4_5min.ipynb` on Colab L4 (<= 3 CU) before launching full 5-seed benchmark.

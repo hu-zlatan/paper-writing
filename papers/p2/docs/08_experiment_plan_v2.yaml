@@ -1,6 +1,7 @@
 # Stage 9 — Pre-Registered Experimental Protocol for CertGrip 2.0
-version: "2.0.0"
-frozen_at: "2026-12-15"
+version: "2.0.1"
+frozen_at: "2026-12-21"
+revision_note: "Aligned lam_init (1.80), conflict_z_thresh (1.25), crush_consec_steps (5 = 10 ms), and 524-d RGB-D feature concat from Wave 1.1/1.2 pilot_v2 calibration."
 target_venue: "CoRL 2027"
 fallback_venues: ["IEEE RA-L", "TMLR"]
 
@@ -26,6 +27,8 @@ simulation:
   f_actuator_max_n: 80.0
   actuator_ramp_ms: 20
   peak_hold_decay: 0.90
+  crush_consec_steps: 5
+  crush_spike_mult: 1.15
   t_hold_primary_s: 15.0
   n_events_primary: 5
   t_hold_ablation_s: [1.0, 5.0, 15.0, 30.0]
@@ -40,9 +43,10 @@ conformal:
   etas: [0.05, 0.15, 0.35]
   gamma: 2.0
   sigma_weight: 0.05
-  lam_init: 1.50
+  lam_init: 1.80
   lam_min: 1.05
   lam_max: 4.00
+  conflict_z_thresh: 1.25
 
 selective_probing:
   tau_u: 0.18
@@ -52,6 +56,9 @@ selective_probing:
 vision_prior:
   backbone: "resnet18"
   backbone_frozen: true
+  rgb_feat_dim: 512
+  depth_geom_dim: 12
+  total_feat_dim: 524
   image_size: [128, 128]
   seeds: [0, 1, 2, 3, 4]
 

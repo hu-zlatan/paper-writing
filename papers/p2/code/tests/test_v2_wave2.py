@@ -1,0 +1,187 @@
+"""CPU-only offline tests for CertGrip 2.0 Wave 2 modules, real-data parsers, and Colab notebooks.
+
+All tests run without PyTorch, torchvision, h5py, huggingface_hub, or network access.
+"""
+from __future__ import annotations
+
+import json
+import pathlib
+import pickle
+import subprocess
+import sys
+
+import numpy as np
+
+from certgrip.v2.real_data import (
+    calibrate_sigma_real_sparsh,
+    eval_zenha_online_replay_free,
+    load_pickle_numpy2_compat,
+)
+from certgrip.v2.vision_prior import (
+    DEPTH_FEAT_DIM,
+    TOTAL_FEAT_DIM,
+    HeteroscedasticPriorEnsemble,
+    MemberWeights,
+    extract_depth_geom_features,
+)
+
+CODE_DIR = pathlib.Path(__file__).resolve().parents[1]
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+COLAB_DIR = CODE_DIR.parent / "colab"
+
+
+def _make_random_member(seed: int, in_dim: int = TOTAL_FEAT_DIM) -> MemberWeights:
+    rng = np.random.default_rng(seed)
+    return MemberWeights(
+        ln_w=np.ones(in_dim, dtype=np.float32),
+        ln_b=np.zeros(in_dim, dtype=np.float32),
+        w1=(rng.standard_normal((128, in_dim)) * 0.05).astype(np.float32),
+        b1=np.zeros(128, dtype=np.float32),
+        w2=(rng.standard_normal((64, 128)) * 0.05).astype(np.float32),
+        b2=np.zeros(64, dtype=np.float32),
+        w3=(rng.standard_normal((4, 64)) * 0.05).astype(np.float32),
+        b3=np.array([-0.8, -2.5, 2.4, -2.5], dtype=np.float32),
+    )
+
+
+def test_depth_geom_features_shape_bounds_and_empty_mask() -> None:
+    empty = np.ones((128, 128), dtype=np.float32) * 0.99
+    f_empty = extract_depth_geom_features(empty)
+    assert f_empty.shape == (DEPTH_FEAT_DIM,)
+    assert np.all(f_empty == 0.0)
+
+    depth = np.ones((128, 128), dtype=np.float32) * 0.99
+    depth[30:90, 40:88] = 0.45 + 0.05 * np.linspace(0.0, 1.0, 60, dtype=np.float32)[:, None]
+    f = extract_depth_geom_features(depth)
+    assert f.shape == (DEPTH_FEAT_DIM,)
+    assert np.all(np.isfinite(f))
+    assert 0.15 < f[0] < 0.25  # fg_ratio = (60*48)/(128*128) = 0.1758
+    assert 0.44 < f[1] < 0.51  # mean depth
+    assert f[6] > 0.0          # iqr > 0
+
+
+def test_vision_prior_numpy_inference_save_load_and_calibration(tmp_path: pathlib.Path) -> None:
+    rng = np.random.default_rng(7)
+    members = [_make_random_member(s) for s in range(5)]
+    ens = HeteroscedasticPriorEnsemble(members=members, seeds=(0, 1, 2, 3, 4), val_nlls=[0.5] * 5)
+
+    x_val = rng.standard_normal((40, TOTAL_FEAT_DIM)).astype(np.float32)
+    mu_val = rng.uniform(0.25, 0.85, size=40).astype(np.float32)
+    fc_val = rng.uniform(5.0, 40.0, size=40).astype(np.float32)
+    cal = ens.calibrate_on_val(x_val, mu_val, fc_val)
+    assert 0.5 <= cal["mu_scale"] <= 3.0
+    assert 1.28 <= cal["z_crush"] <= 2.50
+
+    p0 = ens.predict_prior(x_val[0])
+    assert 0.10 <= p0.mu_vis <= 1.50
+    assert 0.05 <= p0.sigma_log_mu <= 1.00
+    assert 2.5 <= p0.f_crush_safe <= p0.f_crush_hat <= 65.0
+
+    save_p = tmp_path / "ens.npz"
+    ens.save(save_p)
+    loaded = HeteroscedasticPriorEnsemble.load(save_p)
+    p1 = loaded.predict_prior(x_val[0])
+    assert abs(p0.mu_vis - p1.mu_vis) < 1e-6
+    assert abs(p0.sigma_log_mu - p1.sigma_log_mu) < 1e-6
+    assert abs(p0.f_crush_safe - p1.f_crush_safe) < 1e-6
+
+    ps = loaded.predict_single_seed(2, x_val[0])
+    assert 0.10 <= ps.mu_vis <= 1.50
+    assert len(loaded.seed_mu_scales) == 5 and len(loaded.seed_z_crushes) == 5
+    assert all(0.5 <= v <= 3.0 for v in loaded.seed_mu_scales)
+    assert all(1.28 <= v <= 2.50 for v in loaded.seed_z_crushes)
+
+
+def test_numpy2_compat_unpickler_remaps_numpy_core(tmp_path: pathlib.Path) -> None:
+    arr = np.array([1.25, 2.5, 3.75], dtype=np.float64)
+    raw = pickle.dumps({"arr": arr}, protocol=0)
+    # Simulate legacy NumPy 1.x ASCII pickle referencing `numpy.core.numeric`
+    legacy = raw.replace(b"numpy._core", b"numpy.core")
+    p = tmp_path / "legacy_np1.pkl"
+    p.write_bytes(legacy)
+
+    loaded = load_pickle_numpy2_compat(p)
+    assert np.allclose(loaded["arr"], arr)
+
+
+def test_sparsh_sigma_real_calibration_on_synthetic_fixture(tmp_path: pathlib.Path) -> None:
+    rng = np.random.default_rng(123)
+    true_sigma = 0.22
+    trajs = []
+    for _ in range(60):
+        fn = np.full(20, 2.0, dtype=np.float64)
+        mu_ref = float(rng.uniform(0.30, 0.70))
+        mu_onset = mu_ref * float(np.exp(rng.normal(0.0, true_sigma)))
+        ft = np.full(20, 0.4 * mu_ref * 2.0, dtype=np.float64)
+        slip = np.zeros(20, dtype=np.int64)
+        slip[10:] = 1
+        ft[10] = mu_onset * 2.0
+        ft[11:] = mu_ref * 2.0 * np.exp(rng.normal(0.0, 0.02, size=9))
+        trajs.append({"fn": fn, "ft": ft, "slip": slip})
+
+    pkl_path = tmp_path / "dataset_slip_forces.pkl"
+    with open(pkl_path, "wb") as fh:
+        pickle.dump(trajs, fh)
+
+    res = calibrate_sigma_real_sparsh([pkl_path], n_boot=400, seed=42)
+    assert res["n_trajectories"] == 60
+    assert 0.14 <= res["sigma_real"] <= 0.30
+    assert res["ci95_low"] < res["sigma_real"] < res["ci95_high"]
+
+
+def test_zenha_online_replay_free_eval_and_convergence() -> None:
+    rng = np.random.default_rng(99)
+    trajs = []
+    for _ in range(180):
+        mu_true = float(rng.uniform(0.20, 0.80))
+        mu_noisy = mu_true * float(np.exp(rng.normal(0.0, 0.18)))
+        fn = np.full(20, 5.0, dtype=np.float64)
+        ft = np.linspace(0.5, 4.5, 20, dtype=np.float64)
+        ft[:4] = mu_noisy * fn[:4]
+        slip = (ft / fn > mu_true).astype(np.int64)
+        if not np.any(slip):
+            slip[-1] = 1
+            ft[-1] = mu_true * fn[-1] * 1.05
+        trajs.append({"fn": fn, "ft": ft, "slip": slip})
+
+    res = eval_zenha_online_replay_free(trajs, alpha=0.10, n_strata=3)
+    assert res["n_eval"] > 100
+    for arm in ("MondrianDtACI", "MarginalDtACI", "Khamis2021"):
+        assert arm in res["arms"]
+        assert 0.0 <= res["arms"][arm]["slip_rate_all"] <= 1.0
+    assert res["arms"]["MondrianDtACI"]["slip_rate_all"] <= 0.22
+
+
+def test_colab_notebooks_json_egl_and_auto_unassign_compliance() -> None:
+    for nb_name in ("01_pilot_l4_5min.ipynb", "02_full_certgrip2_l4.ipynb"):
+        nb_path = COLAB_DIR / nb_name
+        assert nb_path.exists(), f"Missing Colab notebook: {nb_path}"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        assert nb.get("nbformat") == 4
+        code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+        assert len(code_cells) >= 3
+        first_src = "".join(code_cells[0].get("source", []))
+        assert "%env MUJOCO_GL=egl" in first_src
+        all_src = "\n".join("".join(c.get("source", [])) for c in code_cells)
+        assert "runtime.unassign()" in all_src
+        assert "finally:" in all_src
+        assert "AI_Bridge/Auto_Paper" in all_src
+
+
+def test_wave2_numpy2_compat_checker_zero_errors() -> None:
+    checker = REPO_ROOT / "pipeline" / "scripts" / "check_numpy2_compat.py"
+    if not checker.exists():
+        return
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(checker),
+            str(CODE_DIR / "certgrip" / "v2"),
+            str(CODE_DIR / "run_v2_experiments.py"),
+            str(CODE_DIR / "tests" / "test_v2_wave2.py"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"NumPy 2.x compat failed:\n{proc.stdout}\n{proc.stderr}"
