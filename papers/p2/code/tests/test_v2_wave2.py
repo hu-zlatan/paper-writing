@@ -13,6 +13,7 @@ import sys
 import numpy as np
 
 from certgrip.v2.real_data import (
+    _extract_force_arrays_from_record,
     calibrate_sigma_real_sparsh,
     eval_zenha_online_replay_free,
     load_pickle_numpy2_compat,
@@ -129,6 +130,42 @@ def test_sparsh_sigma_real_calibration_on_synthetic_fixture(tmp_path: pathlib.Pa
     assert res["ci95_low"] < res["sigma_real"] < res["ci95_high"]
 
 
+def test_sparsh_nested_trajectories_dict_and_coef_friction(tmp_path: pathlib.Path) -> None:
+    """Matches exact Meta Sparsh key order where `forces_slip` (T_s, 3) precedes `slip_label` (T,)."""
+    rng = np.random.default_rng(321)
+    true_sigma = 0.20
+    nested: dict[int, dict[str, object]] = {}
+    for tid in range(1, 51):
+        mu_gt = float(rng.uniform(0.30, 0.65))
+        mu_onset = mu_gt * float(np.exp(rng.normal(0.0, true_sigma)))
+        forces = np.zeros((30, 3), dtype=np.float64)
+        forces[:, 2] = 2.5
+        forces[:15, 0] = 0.3 * mu_gt * 2.5
+        forces[15, 0] = mu_onset * 2.5
+        forces[16:, 0] = mu_gt * 2.5 * np.exp(rng.normal(0.0, 0.02, size=14))
+        slip_label = np.zeros(30, dtype=np.float64)
+        slip_label[15:] = 1.0
+        nested[tid] = {
+            "indexes": list(range(30)),
+            "forces": forces,
+            "forces_slip": np.ones((15, 3), dtype=np.float64) * 9.0,  # decoy before slip_label
+            "delta_mag_shear": np.abs(forces[:, 0]),
+            "delta_mag_normal": np.abs(forces[:, 2]),
+            "slip_label": slip_label,
+            "coef_friction": mu_gt,
+        }
+    payload = {"trajectories": nested, "in_contact": np.zeros(100, dtype=np.float64)}
+    pkl_path = tmp_path / "dataset_slip_forces.pkl"
+    with open(pkl_path, "wb") as fh:
+        pickle.dump(payload, fh)
+
+    res = calibrate_sigma_real_sparsh([pkl_path], n_boot=300, seed=7)
+    assert res["n_trajectories"] == 50
+    assert 0.12 <= res["sigma_real"] <= 0.30
+    assert "sigma_real_vs_coef_friction" in res
+    assert 0.12 <= res["sigma_real_vs_coef_friction"] <= 0.30
+
+
 def test_zenha_online_replay_free_eval_and_convergence() -> None:
     rng = np.random.default_rng(99)
     trajs = []
@@ -152,6 +189,53 @@ def test_zenha_online_replay_free_eval_and_convergence() -> None:
     assert res["arms"]["MondrianDtACI"]["slip_rate_all"] <= 0.22
 
 
+def test_zenha_uskin_3d_tensor_extraction_and_scale_invariance() -> None:
+    """Matches real Zenha IROS 2021 uSkin (18, 3, T) layout with static resting baseline and arbitrary scale."""
+    rng = np.random.default_rng(77)
+    trajs_1x = []
+    trajs_500x = []
+    for _ in range(60):
+        t_len = 80
+        mu_true = float(rng.uniform(0.25, 0.75))
+        mu_noisy = mu_true * float(np.exp(rng.normal(0.0, 0.15)))
+        # Static resting magnetic offset per pin/axis
+        offset = rng.uniform(500.0, 1500.0, size=(18, 3, 1))
+        delta = np.zeros((18, 3, t_len), dtype=np.float64)
+        # First 20 frames resting (delta=0), frames 20..79 loaded
+        delta[:, 2, 20:] = 10.0 / 18.0
+        shear_ramp = np.linspace(1.0, 9.0, 60, dtype=np.float64)
+        shear_ramp[:12] = mu_noisy * 10.0
+        delta[:, 0, 20:] = shear_ramp[None, :] / 18.0
+        slip = np.zeros(t_len, dtype=np.int64)
+        slip[20:] = (shear_ramp / 10.0 > mu_true).astype(np.int64)
+        if not np.any(slip):
+            slip[-1] = 1
+            delta[:, 0, -1] = (mu_true * 10.5) / 18.0
+
+        rec_1x = _extract_force_arrays_from_record({
+            "tactile_changes_label": np.zeros(t_len, dtype=np.int64),
+            "tactile_data_raw": offset + delta,
+            "tactile_slips_label": slip,
+        })
+        rec_500x = _extract_force_arrays_from_record({
+            "tactile_changes_label": np.zeros(t_len, dtype=np.int64),
+            "tactile_data_raw": 500.0 * (offset + delta),
+            "tactile_slips_label": slip,
+        })
+        assert rec_1x is not None and rec_500x is not None
+        assert "axis_rms_xyz" in rec_1x
+        assert rec_1x["fn"][0] < 1e-6  # resting baseline removed
+        trajs_1x.append(rec_1x)
+        trajs_500x.append(rec_500x)
+
+    r1 = eval_zenha_online_replay_free(trajs_1x, alpha=0.10, n_strata=3)
+    r500 = eval_zenha_online_replay_free(trajs_500x, alpha=0.10, n_strata=3)
+    assert r1["n_eval"] == r500["n_eval"] > 30
+    for arm in ("MondrianDtACI", "MarginalDtACI", "Khamis2021"):
+        assert r1["arms"][arm]["slip_rate_all"] == r500["arms"][arm]["slip_rate_all"]
+        assert abs(r1["arms"][arm]["mean_force_to_req_ratio"] - r500["arms"][arm]["mean_force_to_req_ratio"]) < 1e-4
+
+
 def test_colab_notebooks_json_egl_and_auto_unassign_compliance() -> None:
     for nb_name in ("01_pilot_l4_5min.ipynb", "02_full_certgrip2_l4.ipynb"):
         nb_path = COLAB_DIR / nb_name
@@ -166,6 +250,9 @@ def test_colab_notebooks_json_egl_and_auto_unassign_compliance() -> None:
         assert "runtime.unassign()" in all_src
         assert "finally:" in all_src
         assert "AI_Bridge/Auto_Paper" in all_src
+        assert "git-lfs" in all_src
+        assert "lfs" in all_src
+        assert "subprocess.Popen" in all_src
 
 
 def test_wave2_numpy2_compat_checker_zero_errors() -> None:
