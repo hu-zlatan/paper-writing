@@ -72,6 +72,15 @@ def _summarize_rows(rows: Sequence[dict[str, Any]], n_strata: int = 3) -> dict[s
     }
 
 
+def _make_tracker(arm: str, q_edges: tuple[float, ...]) -> MondrianDtACI:
+    """Build MondrianDtACI tracker matching arm stratification (safe for non-visual arms with empty q_edges)."""
+    if arm == "CG2-Marginal" or arm not in VISUAL_ARMS:
+        return MondrianDtACI(DtACIConfig(n_strata=1, q_edges=()))
+    if q_edges:
+        return MondrianDtACI(DtACIConfig(n_strata=3, q_edges=q_edges))
+    return MondrianDtACI(DtACIConfig(n_strata=3))
+
+
 def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run one sequential (pool, shift, arm, seed, t_hold) stream in a worker process (zero PyTorch)."""
     from certgrip.v2.sim_v2 import SimV2
@@ -122,11 +131,7 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     else:
         q_edges = ()
 
-    tracker = (
-        MondrianDtACI(DtACIConfig(n_strata=1, q_edges=()))
-        if arm == "CG2-Marginal"
-        else MondrianDtACI(DtACIConfig(n_strata=3, q_edges=q_edges))
-    )
+    tracker = _make_tracker(arm, q_edges)
 
     # Optional sequential warmup on calibration split (id_v2 500..700)
     for wid in warmup_ids:

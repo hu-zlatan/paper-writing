@@ -311,3 +311,15 @@ def test_wave2_numpy2_compat_checker_zero_errors() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"NumPy 2.x compat failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_make_tracker_handles_non_visual_arms_with_empty_q_edges() -> None:
+    import run_v2_experiments as rve
+
+    for arm in ("Khamis2021", "FixedConservative", "CG2-Marginal"):
+        tr = rve._make_tracker(arm, ())
+        assert tr.k_count == 1
+    tr_strat = rve._make_tracker("CertGrip2", (0.35, 0.55))
+    assert tr_strat.k_count == 3
+    tr_fallback = rve._make_tracker("CertGrip2", ())
+    assert tr_fallback.k_count == 3
