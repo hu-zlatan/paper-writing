@@ -24,10 +24,8 @@ from certgrip.v2.real_data import (
     calibrate_sigma_real_sparsh,
     download_sparsh_slip_forces,
     eval_zenha_online_replay_free,
-    inspect_zenha_hdf5,
     load_zenha_trajectories,
 )
-from certgrip.v2.sim_v2 import SimV2
 from certgrip.v2.vision_prior import HeteroscedasticPriorEnsemble, build_or_load_feature_cache
 
 VISUAL_ARMS = ("CertGrip2", "CG2-NoProbe", "CG2-AlwaysProbe", "CG2-Marginal")
@@ -76,6 +74,7 @@ def _summarize_rows(rows: Sequence[dict[str, Any]], n_strata: int = 3) -> dict[s
 
 def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run one sequential (pool, shift, arm, seed, t_hold) stream in a worker process (zero PyTorch)."""
+    from certgrip.v2.sim_v2 import SimV2
     pool: str = job["pool"]
     shift: str | None = job["shift"]
     arm: str = job["arm"]
@@ -225,12 +224,14 @@ def _stage_train_vision(args: argparse.Namespace) -> dict[str, Any]:
     )
     ens.save(model_path)
     dt = time.perf_counter() - t0
+    diag = ens.val_diagnostics(x_va, mu_va, fc_va)
     return {
         "model_path": str(model_path),
         "seeds": list(ens.seeds),
         "val_nlls": [round(v, 4) for v in ens.val_nlls],
         "mu_scale": round(ens.mu_scale, 4),
         "z_crush": round(ens.z_crush, 4),
+        "val_diagnostics": diag,
         "wall_sec": round(dt, 2),
     }
 
@@ -247,8 +248,7 @@ def _stage_eval_real_data(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.zenha_h5:
         h5_paths = [pathlib.Path(p) for p in args.zenha_h5]
-        out["zenha_schema"] = inspect_zenha_hdf5(h5_paths)
-        trajs, _ = load_zenha_trajectories(h5_paths)
+        trajs, out["zenha_schema"] = load_zenha_trajectories(h5_paths)
         out["zenha_eval"] = eval_zenha_online_replay_free(trajs, alpha=0.10, n_strata=3)
     else:
         out["zenha_status"] = "skipped_no_h5_paths_provided"
@@ -274,8 +274,14 @@ def _resolve_sigma_real(args: argparse.Namespace) -> float:
     real_json = pathlib.Path(args.out_dir) / "eval_real_data_summary.json"
     if real_json.exists():
         data = json.loads(real_json.read_text(encoding="utf-8"))
-        if "sparsh" in data and "sigma_real" in data["sparsh"]:
-            return float(data["sparsh"]["sigma_real"])
+        sparsh = data.get("sparsh", {})
+        if isinstance(sparsh, dict):
+            gt_sig = sparsh.get("sigma_real_vs_coef_friction")
+            if gt_sig is not None and math.isfinite(float(gt_sig)) and float(gt_sig) > 0.0:
+                return float(gt_sig)
+            raw_sig = sparsh.get("sigma_real")
+            if raw_sig is not None and math.isfinite(float(raw_sig)) and float(raw_sig) > 0.0:
+                return float(raw_sig)
     return 0.20
 
 

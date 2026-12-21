@@ -21,7 +21,8 @@ RGB_FEAT_DIM = 512
 DEPTH_FEAT_DIM = 12
 TOTAL_FEAT_DIM = RGB_FEAT_DIM + DEPTH_FEAT_DIM
 LOGVAR_MIN = -6.0
-LOGVAR_MAX = 2.0
+LOGVAR_MAX = 0.0
+BETA_NLL = 0.5
 
 
 def _gelu_tanh_np(x: np.ndarray) -> np.ndarray:
@@ -232,6 +233,15 @@ def _train_one_member_torch(
             return self.fc3(h)
 
     model = _Head(x_train.shape[1]).to(dev)
+    # Initialize output bias to empirical target mean and log-variance to prevent step-1 NLL variance blowup
+    with torch.no_grad():
+        mu_var = max(float(np.var(y_mu_train)), 1e-3)
+        c_var = max(float(np.var(y_c_train)), 1e-3)
+        model.fc3.bias[0] = float(np.mean(y_mu_train))
+        model.fc3.bias[1] = float(np.clip(math.log(mu_var), LOGVAR_MIN, LOGVAR_MAX))
+        model.fc3.bias[2] = float(np.mean(y_c_train))
+        model.fc3.bias[3] = float(np.clip(math.log(c_var), LOGVAR_MIN, LOGVAR_MAX))
+
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     xt = torch.from_numpy(x_train.astype(np.float32)).to(dev)
@@ -242,13 +252,17 @@ def _train_one_member_torch(
     yv_mu = torch.from_numpy(y_mu_val.astype(np.float32)).to(dev)
     yv_c = torch.from_numpy(y_c_val.astype(np.float32)).to(dev)
 
-    def _nll(out: torch.Tensor, t_mu: torch.Tensor, t_c: torch.Tensor) -> torch.Tensor:
+    def _nll(out: torch.Tensor, t_mu: torch.Tensor, t_c: torch.Tensor, beta: float = 0.0) -> torch.Tensor:
         m_mu = out[:, 0]
         lv_mu = torch.clamp(out[:, 1], LOGVAR_MIN, LOGVAR_MAX)
         m_c = out[:, 2]
         lv_c = torch.clamp(out[:, 3], LOGVAR_MIN, LOGVAR_MAX)
         l_mu = 0.5 * (lv_mu + ((t_mu - m_mu) ** 2) * torch.exp(-lv_mu))
         l_c = 0.5 * (lv_c + ((t_c - m_c) ** 2) * torch.exp(-lv_c))
+        if beta > 0.0:
+            # Seitzer et al. (ICLR 2022) beta-NLL prevents large-variance samples from vanishing mean gradients
+            l_mu = l_mu * torch.exp(beta * lv_mu.detach())
+            l_c = l_c * torch.exp(beta * lv_c.detach())
         return (l_mu + l_c).mean()
 
     best_val = float("inf")
@@ -262,7 +276,7 @@ def _train_one_member_torch(
         for start in range(0, len(perm), batch_size):
             idx = perm[start : start + batch_size]
             opt.zero_grad(set_to_none=True)
-            loss = _nll(model(xt[idx]), yt_mu[idx], yt_c[idx])
+            loss = _nll(model(xt[idx]), yt_mu[idx], yt_c[idx], beta=BETA_NLL)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
             opt.step()
@@ -419,6 +433,26 @@ class HeteroscedasticPriorEnsemble:
             f_crush_hat=f_crush_hat,
             f_crush_safe=f_crush_safe,
         )
+
+    def val_diagnostics(self, x_val: np.ndarray, mu_val: np.ndarray, f_crush_val: np.ndarray) -> dict[str, float]:
+        """Compute pure-NumPy validation diagnostics for quick health check (zero PyTorch required)."""
+        x_arr = np.asarray(x_val, dtype=np.float32)
+        if x_arr.size == 0:
+            return {}
+        mu_arr = np.asarray(mu_val, dtype=np.float64)
+        fc_arr = np.asarray(f_crush_val, dtype=np.float64)
+        mean_mu, std_mu, mean_c, std_c = self._raw_member_stats(x_arr)
+        mu_pred = np.clip(np.exp(mean_mu), 0.10, 1.50)
+        fc_hat = np.clip(np.exp(mean_c), 2.5, 65.0)
+        fc_safe = np.clip(np.exp(mean_c - self.z_crush * std_c), 2.5, fc_hat)
+        return {
+            "mu_vis_mae": round(float(np.mean(np.abs(mu_pred - mu_arr))), 4),
+            "f_crush_hat_median": round(float(np.median(fc_hat)), 3),
+            "f_crush_safe_median": round(float(np.median(fc_safe)), 3),
+            "sigma_mu_median": round(float(np.median(self.mu_scale * std_mu)), 4),
+            "sigma_c_median": round(float(np.median(std_c)), 4),
+            "crush_safe_coverage_val": round(float(np.mean(fc_safe <= fc_arr)), 4),
+        }
 
     def predict_single_seed(self, seed_idx: int, feat_524: np.ndarray) -> VisionPriorOutput:
         """Predict using one ensemble member (for 5-seed evaluation reporting mean +/- std)."""

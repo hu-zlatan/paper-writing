@@ -4,6 +4,7 @@ All tests run without PyTorch, torchvision, h5py, huggingface_hub, or network ac
 """
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import pickle
@@ -20,11 +21,13 @@ from certgrip.v2.real_data import (
 )
 from certgrip.v2.vision_prior import (
     DEPTH_FEAT_DIM,
+    LOGVAR_MAX,
     TOTAL_FEAT_DIM,
     HeteroscedasticPriorEnsemble,
     MemberWeights,
     extract_depth_geom_features,
 )
+from run_v2_experiments import _resolve_sigma_real
 
 CODE_DIR = pathlib.Path(__file__).resolve().parents[1]
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
@@ -91,6 +94,42 @@ def test_vision_prior_numpy_inference_save_load_and_calibration(tmp_path: pathli
     assert len(loaded.seed_mu_scales) == 5 and len(loaded.seed_z_crushes) == 5
     assert all(0.5 <= v <= 3.0 for v in loaded.seed_mu_scales)
     assert all(1.28 <= v <= 2.50 for v in loaded.seed_z_crushes)
+
+
+def test_vision_prior_logvar_cap_and_val_diagnostics() -> None:
+    assert LOGVAR_MAX == 0.0
+    rng = np.random.default_rng(19)
+    members = [_make_random_member(s) for s in range(3)]
+    ens = HeteroscedasticPriorEnsemble(members=members, seeds=(0, 1, 2), val_nlls=[0.4] * 3)
+    x_val = rng.standard_normal((30, TOTAL_FEAT_DIM)).astype(np.float32)
+    mu_val = rng.uniform(0.30, 0.70, size=30).astype(np.float32)
+    fc_val = rng.uniform(10.0, 35.0, size=30).astype(np.float32)
+    ens.calibrate_on_val(x_val, mu_val, fc_val)
+    diag = ens.val_diagnostics(x_val, mu_val, fc_val)
+    for k in (
+        "mu_vis_mae",
+        "f_crush_hat_median",
+        "f_crush_safe_median",
+        "sigma_mu_median",
+        "sigma_c_median",
+        "crush_safe_coverage_val",
+    ):
+        assert k in diag and np.isfinite(diag[k])
+    assert diag["f_crush_safe_median"] > 2.5
+    assert 0.0 <= diag["crush_safe_coverage_val"] <= 1.0
+
+
+def test_resolve_sigma_real_prefers_coef_friction(tmp_path: pathlib.Path) -> None:
+    summary = tmp_path / "eval_real_data_summary.json"
+    summary.write_text(
+        json.dumps({"sparsh": {"sigma_real": 0.3565, "sigma_real_vs_coef_friction": 0.2212}}),
+        encoding="utf-8",
+    )
+    ns = argparse.Namespace(sigma_real=None, out_dir=str(tmp_path))
+    assert abs(_resolve_sigma_real(ns) - 0.2212) < 1e-6
+
+    summary.write_text(json.dumps({"sparsh": {"sigma_real": 0.3565}}), encoding="utf-8")
+    assert abs(_resolve_sigma_real(ns) - 0.3565) < 1e-6
 
 
 def test_numpy2_compat_unpickler_remaps_numpy_core(tmp_path: pathlib.Path) -> None:
