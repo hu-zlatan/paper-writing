@@ -1064,3 +1064,14 @@ Run order when both papers are active: AUTOPILOT §7.
 
 - No open issues, no owner reply on the run-48 decision; all paper-level items already done. No work started.
 - **Next:** still waits for the owner's decision (suggested by about 11-18 if (a) or (b)).
+
+## PIVOT — CertGrip 2.0 (v4 -> v5, CoRL 2027) — Wave 1 Core Implementation
+
+- **Started:** 2026-12-15 (owner approved 1A–5A architecture & Google Colab L4 compute route)
+- **Target venue:** CoRL 2027 (fallbacks: IEEE RA-L, TMLR); Colab L4 budget cap: pilot <= 3 CU, single run <= 20 CU, full cycle <= 120 CU (`require_auto_unassign: true`).
+- **Wave 1 deliverables landed (CPU smoke-verified):**
+  - `code/certgrip/v2/{__init__,objects,conformal_v2,controllers,sim_v2}.py`: 4 material clusters with 20% visual contamination, tabletop-to-lift tactile anti-crush preload, selective low-force micro-slip probe with 50 ms post-probe arrest settle, 15 s 5-pulse hold, 6 matched-input controllers (zero privileged inputs), replay-free `MondrianDtACI` with unbiased proxy target & fragility anti-windup, and explicit `physically_feasible` vs `capped_by_crush` reporting.
+  - `code/tests/test_v2_core.py`: CPU smoke & unit test suite (< 60 s, zero PyTorch required).
+  - `code/requirements_colab.txt`, `data/README.md`, `docs/07_hypotheses_v2.md`, `docs/08_experiment_plan_v2.yaml`.
+- **Legacy v1–v4 preservation:** zero modifications to `code/certgrip/*.py`, `code/requirements.txt`, `.github/workflows/experiments.yml`, `results/v1..v4/`, or existing 13 `tests/` files.
+- **Next:** Wave 2 (`vision_prior.py`, `real_data.py`, `run_v2_experiments.py`, `colab/01_pilot_l4_5min.ipynb`, `colab/02_full_certgrip2_l4.ipynb`).
