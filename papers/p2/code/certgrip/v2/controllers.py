@@ -16,7 +16,7 @@ from .conformal_v2 import (
     MondrianDtACI,
     compute_grip_force,
     fuse_friction_log_normal,
-    should_probe_gate,
+    probe_gate_reason,
 )
 from .objects import VisionPriorOutput
 
@@ -53,6 +53,7 @@ class BaseGripController(abc.ABC):
         self.stratum = 0
         self.lam = 1.5
         self.probed = False
+        self.probe_trigger_reason = "none"
         self.capped_any = False
 
     def preload_cap(self) -> float:
@@ -91,31 +92,39 @@ class CertGrip2Controller(BaseGripController):
         tau_u: float = 0.18,
         tau_f: float = 0.75,
         probe_mode: str = "selective",
+        stratify_on: str = "mu_vis",
         name: str = "CertGrip2",
     ):
         super().__init__(name=name, prior=prior)
         if probe_mode not in ("selective", "never", "always"):
             raise ValueError(f"Unknown probe_mode: {probe_mode}")
+        if stratify_on not in ("mu_vis", "mu_hat"):
+            raise ValueError(f"Unknown stratify_on: {stratify_on}")
         self.tracker = tracker
         self.tau_u = float(tau_u)
         self.tau_f = float(tau_f)
         self.probe_mode = probe_mode
+        self.stratify_on = stratify_on
 
     def decide_probe(self, ft_static_noisy: float) -> bool:
         self._update_ft_eff(ft_static_noisy)
         lam_vis, stratum_vis = self.tracker.get_lambda(self.prior.mu_vis)
         self.lam, self.stratum = lam_vis, stratum_vis
         if self.probe_mode == "never":
+            self.probe_trigger_reason = "never"
             return False
         if self.probe_mode == "always":
+            self.probe_trigger_reason = "always"
             return True
-        return should_probe_gate(
+        do_probe, reason = probe_gate_reason(
             prior=self.prior,
             ft_static=ft_static_noisy,
             lam=lam_vis,
             tau_u=self.tau_u,
             tau_f=self.tau_f,
         )
+        self.probe_trigger_reason = reason
+        return do_probe
 
     def on_probe_complete(self, probe_res: dict | None, sigma_real: float) -> None:
         if probe_res is not None and probe_res.get("found", False):
@@ -130,7 +139,9 @@ class CertGrip2Controller(BaseGripController):
             self.probed = probe_res is not None
             self.mu_hat = float(self.prior.mu_vis)
             self.sigma_mu = float(self.prior.sigma_log_mu)
-        self.lam, self.stratum = self.tracker.get_lambda(self.mu_hat)
+        # Action-independent Mondrian stratification on pre-action visual prior when stratify_on == "mu_vis".
+        strat_mu = self.prior.mu_vis if self.stratify_on == "mu_vis" else self.mu_hat
+        self.lam, self.stratum = self.tracker.get_lambda(strat_mu)
 
     def step_force(self, ft_noisy: float) -> tuple[float, bool]:
         ft_eff = self._update_ft_eff(ft_noisy)
@@ -152,15 +163,27 @@ class CertGrip2Controller(BaseGripController):
 class CG2NoProbeController(CertGrip2Controller):
     """Ablation 1: visual prior + Mondrian DtACI without probing."""
 
-    def __init__(self, prior: VisionPriorOutput, tracker: MondrianDtACI):
-        super().__init__(prior=prior, tracker=tracker, probe_mode="never", name="CG2-NoProbe")
+    def __init__(self, prior: VisionPriorOutput, tracker: MondrianDtACI, stratify_on: str = "mu_vis"):
+        super().__init__(
+            prior=prior,
+            tracker=tracker,
+            probe_mode="never",
+            stratify_on=stratify_on,
+            name="CG2-NoProbe",
+        )
 
 
 class CG2AlwaysProbeController(CertGrip2Controller):
     """Ablation 2: always probe + fusion + Mondrian DtACI."""
 
-    def __init__(self, prior: VisionPriorOutput, tracker: MondrianDtACI):
-        super().__init__(prior=prior, tracker=tracker, probe_mode="always", name="CG2-AlwaysProbe")
+    def __init__(self, prior: VisionPriorOutput, tracker: MondrianDtACI, stratify_on: str = "mu_vis"):
+        super().__init__(
+            prior=prior,
+            tracker=tracker,
+            probe_mode="always",
+            stratify_on=stratify_on,
+            name="CG2-AlwaysProbe",
+        )
 
 
 class CG2MarginalController(CertGrip2Controller):
@@ -172,6 +195,7 @@ class CG2MarginalController(CertGrip2Controller):
         tracker: MondrianDtACI,
         tau_u: float = 0.18,
         tau_f: float = 0.75,
+        stratify_on: str = "mu_vis",
     ):
         if tracker.k_count != 1:
             raise ValueError("CG2MarginalController requires a MondrianDtACI tracker with n_strata=1")
@@ -181,6 +205,7 @@ class CG2MarginalController(CertGrip2Controller):
             tau_u=tau_u,
             tau_f=tau_f,
             probe_mode="selective",
+            stratify_on=stratify_on,
             name="CG2-Marginal",
         )
 
@@ -202,6 +227,7 @@ class Khamis2021Controller(BaseGripController):
 
     def decide_probe(self, ft_static_noisy: float) -> bool:
         self._update_ft_eff(ft_static_noisy)
+        self.probe_trigger_reason = "always"
         return True
 
     def on_probe_complete(self, probe_res: dict | None, sigma_real: float) -> None:
@@ -238,6 +264,7 @@ class FixedConservativeController(BaseGripController):
 
     def decide_probe(self, ft_static_noisy: float) -> bool:
         self._update_ft_eff(ft_static_noisy)
+        self.probe_trigger_reason = "never"
         return False
 
     def on_probe_complete(self, probe_res: dict | None, sigma_real: float) -> None:
@@ -262,24 +289,37 @@ def make_controller(
     tracker: MondrianDtACI | None = None,
     tau_u: float = 0.18,
     tau_f: float = 0.75,
+    stratify_on: str = "mu_vis",
 ) -> BaseGripController:
     """Factory creating any of the 6 registered comparison arms."""
     if arm == "CertGrip2":
         if tracker is None:
             tracker = MondrianDtACI(DtACIConfig(n_strata=3))
-        return CertGrip2Controller(prior=prior, tracker=tracker, tau_u=tau_u, tau_f=tau_f)
+        return CertGrip2Controller(
+            prior=prior,
+            tracker=tracker,
+            tau_u=tau_u,
+            tau_f=tau_f,
+            stratify_on=stratify_on,
+        )
     if arm == "CG2-NoProbe":
         if tracker is None:
             tracker = MondrianDtACI(DtACIConfig(n_strata=3))
-        return CG2NoProbeController(prior=prior, tracker=tracker)
+        return CG2NoProbeController(prior=prior, tracker=tracker, stratify_on=stratify_on)
     if arm == "CG2-AlwaysProbe":
         if tracker is None:
             tracker = MondrianDtACI(DtACIConfig(n_strata=3))
-        return CG2AlwaysProbeController(prior=prior, tracker=tracker)
+        return CG2AlwaysProbeController(prior=prior, tracker=tracker, stratify_on=stratify_on)
     if arm == "CG2-Marginal":
         if tracker is None:
             tracker = MondrianDtACI(DtACIConfig(n_strata=1, q_edges=()))
-        return CG2MarginalController(prior=prior, tracker=tracker, tau_u=tau_u, tau_f=tau_f)
+        return CG2MarginalController(
+            prior=prior,
+            tracker=tracker,
+            tau_u=tau_u,
+            tau_f=tau_f,
+            stratify_on=stratify_on,
+        )
     if arm == "Khamis2021":
         return Khamis2021Controller(prior=prior)
     if arm == "FixedConservative":

@@ -1,6 +1,6 @@
-"""Unified CLI runner for CertGrip 2.0 Wave 2 experiments (GPU feature cache, 5-seed vision prior, real data, full MuJoCo benchmarks).
+"""Unified CLI runner for CertGrip 2.0 Wave 2/3 experiments (GPU feature cache, 5-seed vision prior, real data, full MuJoCo benchmarks).
 
-Supports stage-by-stage execution and JSONL checkpoint resumption so Colab L4 sessions never waste CU.
+Supports stage-by-stage execution and config-fingerprinted JSONL checkpoint resumption so Colab L4 sessions never waste CU.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from certgrip.v2.conformal_v2 import DtACIConfig, MondrianDtACI, fit_quantile_edges
+from certgrip.v2.conformal_v2 import DtACIConfig, MondrianDtACI, fit_probe_tau_u, fit_quantile_edges
 from certgrip.v2.controllers import ALL_ARMS, make_controller
 from certgrip.v2.objects import POOLS_V2, VisionPriorOutput, sample_instance_v2, synthetic_material_prior
 from certgrip.v2.real_data import (
@@ -29,38 +29,88 @@ from certgrip.v2.real_data import (
 from certgrip.v2.vision_prior import HeteroscedasticPriorEnsemble, build_or_load_feature_cache
 
 VISUAL_ARMS = ("CertGrip2", "CG2-NoProbe", "CG2-AlwaysProbe", "CG2-Marginal")
+STRATIFIED_VISUAL_ARMS = ("CertGrip2", "CG2-NoProbe", "CG2-AlwaysProbe")
+SELECTIVE_PROBE_ARMS = ("CertGrip2", "CG2-Marginal")
 BASELINE_ARMS = ("Khamis2021", "FixedConservative")
 SHIFTS_LIST = ("S1_low_mu", "S2_high_contam", "S3_strong_dist")
+PARETO_PROBE_RATES = (0.0, 0.25, 0.50, 0.75)
 
 
 def _parse_seeds(raw: str) -> list[int]:
     return [int(x.strip()) for x in raw.split(",") if x.strip()]
 
 
-def _summarize_rows(rows: Sequence[dict[str, Any]], n_strata: int = 3) -> dict[str, Any]:
+def _assign_stratum(val: float, q_edges: Sequence[float]) -> int:
+    for idx, edge in enumerate(q_edges):
+        if val < edge:
+            return idx
+    return len(q_edges)
+
+
+def _stratum_stats(sub: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    n_sub = len(sub)
+    sub_unc = [r for r in sub if not r["capped_by_crush"]]
+    sub_act = [r for r in sub if not (r["capped_by_crush"] and r["slip"])]
+    return {
+        "n": n_sub,
+        "slip_rate": round(sum(r["slip"] for r in sub) / n_sub, 4),
+        "n_uncapped": len(sub_unc),
+        "slip_rate_uncapped": round(sum(r["slip"] for r in sub_unc) / len(sub_unc), 4) if sub_unc else 0.0,
+        "n_aci_active": len(sub_act),
+        "slip_rate_aci_active": round(sum(r["slip"] for r in sub_act) / len(sub_act), 4) if sub_act else 0.0,
+        "crush_rate": round(sum(r["crush"] for r in sub) / n_sub, 4),
+    }
+
+
+def _summarize_rows(
+    rows: Sequence[dict[str, Any]],
+    n_strata: int = 3,
+    phys_q_edges: Sequence[float] = (),
+) -> dict[str, Any]:
     n = len(rows)
     if n == 0:
         return {"n": 0}
     feas = [r for r in rows if r["physically_feasible"]]
+    uncapped = [r for r in rows if not r["capped_by_crush"]]
+    aci_active = [r for r in rows if not (r["capped_by_crush"] and r["slip"])]
     reasons = Counter(r["reason"] for r in rows if r["slip"])
+    probe_reasons = Counter(str(r.get("probe_trigger_reason", "none")) for r in rows)
+
     per_stratum: dict[str, dict[str, Any]] = {}
     for s in range(n_strata):
         sub = [r for r in rows if int(r["stratum"]) == s]
         if sub:
-            per_stratum[f"S{s}"] = {
-                "n": len(sub),
-                "slip_rate": round(sum(r["slip"] for r in sub) / len(sub), 4),
-                "crush_rate": round(sum(r["crush"] for r in sub) / len(sub), 4),
-            }
-    worst_slip = max((v["slip_rate"] for v in per_stratum.values()), default=round(sum(r["slip"] for r in rows) / n, 4))
-    return {
+            per_stratum[f"S{s}"] = _stratum_stats(sub)
+
+    slip_all = round(sum(r["slip"] for r in rows) / n, 4)
+    slip_unc = round(sum(r["slip"] for r in uncapped) / len(uncapped), 4) if uncapped else 0.0
+    slip_act = round(sum(r["slip"] for r in aci_active) / len(aci_active), 4) if aci_active else 0.0
+
+    worst_slip = max((v["slip_rate"] for v in per_stratum.values()), default=slip_all)
+    worst_slip_unc = max(
+        (v["slip_rate_uncapped"] for v in per_stratum.values() if v["n_uncapped"] > 0),
+        default=slip_unc,
+    )
+    worst_slip_act = max(
+        (v["slip_rate_aci_active"] for v in per_stratum.values() if v["n_aci_active"] > 0),
+        default=slip_act,
+    )
+
+    out: dict[str, Any] = {
         "n": n,
-        "slip_rate_all": round(sum(r["slip"] for r in rows) / n, 4),
+        "n_uncapped": len(uncapped),
+        "n_aci_active": len(aci_active),
+        "slip_rate_all": slip_all,
         "slip_rate_feasible": round(sum(r["slip"] for r in feas) / max(1, len(feas)), 4),
+        "slip_rate_uncapped": slip_unc,
+        "slip_rate_aci_active": slip_act,
         "worst_stratum_slip_rate": round(float(worst_slip), 4),
+        "worst_stratum_slip_rate_uncapped": round(float(worst_slip_unc), 4),
+        "worst_stratum_slip_rate_aci_active": round(float(worst_slip_act), 4),
         "per_stratum": per_stratum,
         "crush_rate": round(sum(r["crush"] for r in rows) / n, 4),
         "probe_rate": round(sum(r["probed"] for r in rows) / n, 4),
+        "probe_trigger_reasons": dict(probe_reasons),
         "capped_rate": round(sum(r["capped_by_crush"] for r in rows) / n, 4),
         "mean_force_n": round(sum(r["mean_force_n"] for r in rows) / n, 3),
         "mean_total_impulse_ns": round(sum(r["total_impulse_ns"] for r in rows) / n, 3),
@@ -70,6 +120,45 @@ def _summarize_rows(rows: Sequence[dict[str, Any]], n_strata: int = 3) -> dict[s
         "settle_contact_lost": sum(1 for r in rows if r["reason"] == "settle_contact_lost"),
         "slip_reasons": dict(reasons),
     }
+
+    if all("mu_true" in r for r in rows):
+        edges_used = (
+            tuple(float(x) for x in phys_q_edges)
+            if phys_q_edges
+            else fit_quantile_edges([float(r["mu_true"]) for r in rows], n_strata=3)
+        )
+        phys_per_stratum: dict[str, dict[str, Any]] = {}
+        n_phys = len(edges_used) + 1
+        for s in range(n_phys):
+            sub = [r for r in rows if _assign_stratum(float(r["mu_true"]), edges_used) == s]
+            if sub:
+                phys_per_stratum[f"S{s}"] = _stratum_stats(sub)
+        out["phys_q_edges"] = [round(float(x), 4) for x in edges_used]
+        out["phys_per_stratum"] = phys_per_stratum
+        out["phys_worst_stratum_slip_rate"] = round(
+            float(max((v["slip_rate"] for v in phys_per_stratum.values()), default=slip_all)),
+            4,
+        )
+        out["phys_worst_stratum_slip_rate_uncapped"] = round(
+            float(
+                max(
+                    (v["slip_rate_uncapped"] for v in phys_per_stratum.values() if v["n_uncapped"] > 0),
+                    default=slip_unc,
+                )
+            ),
+            4,
+        )
+        out["phys_worst_stratum_slip_rate_aci_active"] = round(
+            float(
+                max(
+                    (v["slip_rate_aci_active"] for v in phys_per_stratum.values() if v["n_aci_active"] > 0),
+                    default=slip_act,
+                )
+            ),
+            4,
+        )
+
+    return out
 
 
 def _make_tracker(arm: str, q_edges: tuple[float, ...]) -> MondrianDtACI:
@@ -81,9 +170,19 @@ def _make_tracker(arm: str, q_edges: tuple[float, ...]) -> MondrianDtACI:
     return MondrianDtACI(DtACIConfig(n_strata=3))
 
 
+def _build_config_sig(job: dict[str, Any]) -> str:
+    return (
+        f"w3.1|arm={job['arm']}|s={int(job['seed_idx'])}|th={float(job['t_hold']):.2f}"
+        f"|ne={int(job['n_events'])}|sr={float(job['sigma_real']):.6f}|pm={job['prior_mode']}"
+        f"|st={job.get('stratify_on', 'mu_vis')}|tpr={float(job.get('target_probe_rate', 0.50)):.4f}"
+        f"|tu={job.get('tau_u', None)}"
+    )
+
+
 def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     """Run one sequential (pool, shift, arm, seed, t_hold) stream in a worker process (zero PyTorch)."""
     from certgrip.v2.sim_v2 import SimV2
+
     pool: str = job["pool"]
     shift: str | None = job["shift"]
     arm: str = job["arm"]
@@ -94,15 +193,25 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     warmup_ids: list[int] = list(job["warmup_ids"])
     eval_ids: list[int] = list(job["eval_ids"])
     prior_mode: str = job["prior_mode"]
+    stratify_on: str = str(job.get("stratify_on", "mu_vis"))
+    target_probe_rate: float = float(job.get("target_probe_rate", 0.50))
+    tau_u_override = job.get("tau_u", None)
     out_jsonl = pathlib.Path(job["out_jsonl"])
+    config_sig = _build_config_sig(job)
 
     if job.get("resume", True) and out_jsonl.exists():
         existing = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if len(existing) == len(eval_ids):
+        if existing and len(existing) == len(eval_ids) and existing[0].get("config_sig") == config_sig:
+            cached_phys_edges = tuple(float(x) for x in existing[0].get("phys_q_edges", ()))
             return {
                 "job_key": job["job_key"],
                 "skipped_cached": True,
-                "summary": _summarize_rows(existing),
+                "config_sig": config_sig,
+                "tau_u": existing[0].get("tau_u"),
+                "target_probe_rate": target_probe_rate,
+                "stratify_on": stratify_on,
+                "phys_q_edges": [round(float(x), 4) for x in cached_phys_edges],
+                "summary": _summarize_rows(existing, phys_q_edges=cached_phys_edges),
             }
 
     ens = HeteroscedasticPriorEnsemble.load(job["model_path"]) if prior_mode == "vision" else None
@@ -119,25 +228,58 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
         assert ens is not None
         return ens.predict_single_seed(seed_idx, feat_map[(p_name, int(inst.obj_id))])
 
-    # Fit Mondrian quantile edges causally on id_v2 cal split (500..700)
+    # 1) Audit-only physical-friction 3-stratum edges on calibration split (shared across ALL 6 arms, never passed to controllers).
     cal_pool = job.get("cal_pool", "id_v2")
     cal_ids = list(job.get("cal_ids", []))
-    if cal_ids and arm != "CG2-Marginal":
-        cal_mus = []
+    phys_cal_ids = list(job.get("phys_cal_ids", cal_ids))
+    if phys_cal_ids:
+        cal_true_mus = [
+            sample_instance_v2(cal_pool, int(cid), t_hold=t_hold, n_events=n_events, shift=None).mu
+            for cid in phys_cal_ids
+        ]
+        phys_q_edges = fit_quantile_edges(cal_true_mus, n_strata=3)
+    else:
+        phys_q_edges = ()
+
+    # 2) Causal visual-prior calibration on cal_ids:
+    #    - q_edges for stratified visual arms (CertGrip2, CG2-NoProbe, CG2-AlwaysProbe)
+    #    - tau_u for all selective-probing arms (CertGrip2 AND CG2-Marginal) for strict parity
+    cal_mus: list[float] = []
+    cal_sigmas: list[float] = []
+    if cal_ids and arm in VISUAL_ARMS:
         for cid in cal_ids:
             c_inst = sample_instance_v2(cal_pool, int(cid), t_hold=t_hold, n_events=n_events, shift=None)
-            cal_mus.append(_get_prior(cal_pool, c_inst).mu_vis)
+            c_prior = _get_prior(cal_pool, c_inst)
+            cal_mus.append(c_prior.mu_vis)
+            cal_sigmas.append(c_prior.sigma_log_mu)
+
+    if cal_mus and arm in STRATIFIED_VISUAL_ARMS:
         q_edges = fit_quantile_edges(cal_mus, n_strata=3)
     else:
         q_edges = ()
 
+    if tau_u_override is not None:
+        tau_u = float(tau_u_override)
+    elif cal_sigmas and arm in SELECTIVE_PROBE_ARMS:
+        tau_u = fit_probe_tau_u(cal_sigmas, target_probe_rate=target_probe_rate)
+    else:
+        tau_u = 0.18
+
+    tau_u_json: float | None = None if not math.isfinite(tau_u) else round(float(tau_u), 6)
+    phys_q_edges_json = [round(float(x), 6) for x in phys_q_edges]
     tracker = _make_tracker(arm, q_edges)
 
     # Optional sequential warmup on calibration split (id_v2 500..700)
     for wid in warmup_ids:
         w_inst = sample_instance_v2(cal_pool, int(wid), t_hold=t_hold, n_events=n_events, shift=None)
         w_prior = _get_prior(cal_pool, w_inst)
-        w_ctl = make_controller(arm=arm, prior=w_prior, tracker=tracker)
+        w_ctl = make_controller(
+            arm=arm,
+            prior=w_prior,
+            tracker=tracker,
+            tau_u=tau_u,
+            stratify_on=stratify_on,
+        )
         SimV2(w_inst).run_episode(controller=w_ctl, t_hold=t_hold, sigma_real=sigma_real)
 
     eval_rows: list[dict[str, Any]] = []
@@ -146,22 +288,42 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
         for oid in eval_ids:
             inst = sample_instance_v2(pool, int(oid), t_hold=t_hold, n_events=n_events, shift=shift)
             prior = _get_prior(pool, inst)
-            ctl = make_controller(arm=arm, prior=prior, tracker=tracker)
+            ctl = make_controller(
+                arm=arm,
+                prior=prior,
+                tracker=tracker,
+                tau_u=tau_u,
+                stratify_on=stratify_on,
+            )
             row = SimV2(inst).run_episode(controller=ctl, t_hold=t_hold, sigma_real=sigma_real)
             row["seed_idx"] = seed_idx
             row["shift"] = shift or "none"
             row["t_hold"] = t_hold
+            row["tau_u"] = tau_u_json
+            row["target_probe_rate"] = target_probe_rate
+            row["stratify_on"] = stratify_on
+            row["phys_q_edges"] = phys_q_edges_json
+            row["config_sig"] = config_sig
             for k in ("mean_force_n", "max_force_n", "total_impulse_ns", "probe_impulse_ns", "wall_sec"):
                 if not math.isfinite(float(row[k])):
                     raise RuntimeError(f"Non-finite metric {k}={row[k]} on job={job['job_key']} oid={oid}")
             eval_rows.append(row)
             fh.write(json.dumps(row) + "\n")
 
-    return {
+    job_res: dict[str, Any] = {
         "job_key": job["job_key"],
         "skipped_cached": False,
-        "summary": _summarize_rows(eval_rows),
+        "config_sig": config_sig,
+        "tau_u": tau_u_json,
+        "target_probe_rate": target_probe_rate,
+        "stratify_on": stratify_on,
+        "q_edges": [round(float(x), 4) for x in q_edges],
+        "phys_q_edges": [round(float(x), 4) for x in phys_q_edges],
+        "summary": _summarize_rows(eval_rows, phys_q_edges=phys_q_edges),
     }
+    if arm in VISUAL_ARMS:
+        job_res["tracker_audit"] = tracker.audit_summary()
+    return job_res
 
 
 def _stage_render_cache(args: argparse.Namespace) -> dict[str, Any]:
@@ -295,6 +457,9 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
     cdir = pathlib.Path(args.cache_dir)
     seeds = _parse_seeds(args.seeds)
     sigma_real = _resolve_sigma_real(args)
+    target_probe_rate = float(args.target_probe_rate)
+    tau_u_override = args.tau_u
+    stratify_on = str(args.stratify_on)
     jobs: list[dict[str, Any]] = []
 
     if args.stage == "run_pilot":
@@ -311,10 +476,14 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                 "n_events": 3,
                 "sigma_real": sigma_real,
                 "cal_pool": "pilot_v2",
-                "cal_ids": list(range(28, 40)),
+                "cal_ids": list(range(28, 40)) if arm in VISUAL_ARMS else [],
+                "phys_cal_ids": list(range(28, 40)),
                 "warmup_ids": [],
                 "eval_ids": list(range(40)),
                 "prior_mode": args.prior_mode,
+                "stratify_on": stratify_on,
+                "target_probe_rate": target_probe_rate,
+                "tau_u": tau_u_override,
                 "model_path": model_path,
                 "feature_caches": fcaches,
                 "out_jsonl": str(out_dir / "raw" / f"pilot_v2_{arm}_s0.jsonl"),
@@ -337,9 +506,13 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                     "sigma_real": sigma_real,
                     "cal_pool": "id_v2",
                     "cal_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
+                    "phys_cal_ids": list(range(500, 700)),
                     "warmup_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
                     "eval_ids": list(range(700, 1100)),
                     "prior_mode": args.prior_mode,
+                    "stratify_on": stratify_on,
+                    "target_probe_rate": target_probe_rate,
+                    "tau_u": tau_u_override,
                     "model_path": model_path,
                     "feature_caches": fcaches,
                     "out_jsonl": str(out_dir / "raw" / f"id_v2_{arm}_s{s}.jsonl"),
@@ -366,12 +539,64 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "sigma_real": sigma_real,
                         "cal_pool": "id_v2",
                         "cal_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
+                        "phys_cal_ids": list(range(500, 700)),
                         "warmup_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
                         "eval_ids": list(range(600)),
                         "prior_mode": args.prior_mode,
+                        "stratify_on": stratify_on,
+                        "target_probe_rate": target_probe_rate,
+                        "tau_u": tau_u_override,
                         "model_path": model_path,
                         "feature_caches": fcaches,
                         "out_jsonl": str(out_dir / "raw" / f"shift_v2_{sh}_{arm}_s{s}.jsonl"),
+                        "resume": args.resume,
+                    })
+    elif args.stage == "run_probe_pareto":
+        model_path = str(cdir / "vision_prior_5seed.npz")
+        pareto_regimes = [
+            (
+                "id_v2",
+                "id_v2",
+                None,
+                list(range(700, 1100)),
+                {"id_v2": str(cdir / "features_id_v2.npz")},
+            ),
+            (
+                "shift_S2",
+                "shift_v2",
+                "S2_high_contam",
+                list(range(600)),
+                {
+                    "id_v2": str(cdir / "features_id_v2.npz"),
+                    "shift_v2": str(cdir / "features_shift_v2_S2_high_contam.npz"),
+                },
+            ),
+        ]
+        for reg_tag, pool_name, sh_name, ev_ids, fcaches in pareto_regimes:
+            for rate in PARETO_PROBE_RATES:
+                r_tag = f"r{int(round(rate * 100)):02d}"
+                for s in seeds:
+                    jobs.append({
+                        "job_key": f"pareto|{reg_tag}|{r_tag}|s{s}",
+                        "pool": pool_name,
+                        "shift": sh_name,
+                        "arm": "CertGrip2",
+                        "seed_idx": s,
+                        "t_hold": 15.0,
+                        "n_events": 5,
+                        "sigma_real": sigma_real,
+                        "cal_pool": "id_v2",
+                        "cal_ids": list(range(500, 700)),
+                        "phys_cal_ids": list(range(500, 700)),
+                        "warmup_ids": list(range(500, 700)),
+                        "eval_ids": ev_ids,
+                        "prior_mode": args.prior_mode,
+                        "stratify_on": stratify_on,
+                        "target_probe_rate": rate,
+                        "tau_u": None,
+                        "model_path": model_path,
+                        "feature_caches": fcaches,
+                        "out_jsonl": str(out_dir / "raw" / f"pareto_{reg_tag}_{r_tag}_s{s}.jsonl"),
                         "resume": args.resume,
                     })
     elif args.stage == "run_hold_ablation":
@@ -380,25 +605,31 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
         hold_configs = [(1.0, 1), (5.0, 3), (15.0, 5), (30.0, 10)]
         for t_h, n_ev in hold_configs:
             for arm in ALL_ARMS:
-                jobs.append({
-                    "job_key": f"hold_{int(t_h)}s|{arm}|s0",
-                    "pool": "id_v2",
-                    "shift": None,
-                    "arm": arm,
-                    "seed_idx": 0,
-                    "t_hold": t_h,
-                    "n_events": n_ev,
-                    "sigma_real": sigma_real,
-                    "cal_pool": "id_v2",
-                    "cal_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
-                    "warmup_ids": list(range(500, 600)) if arm in VISUAL_ARMS else [],
-                    "eval_ids": list(range(700, 900)),
-                    "prior_mode": args.prior_mode,
-                    "model_path": model_path,
-                    "feature_caches": fcaches,
-                    "out_jsonl": str(out_dir / "raw" / f"hold_{int(t_h)}s_{arm}_s0.jsonl"),
-                    "resume": args.resume,
-                })
+                arm_seeds = seeds if arm in VISUAL_ARMS else [0]
+                for s in arm_seeds:
+                    jobs.append({
+                        "job_key": f"hold_{int(t_h)}s|{arm}|s{s}",
+                        "pool": "id_v2",
+                        "shift": None,
+                        "arm": arm,
+                        "seed_idx": s,
+                        "t_hold": t_h,
+                        "n_events": n_ev,
+                        "sigma_real": sigma_real,
+                        "cal_pool": "id_v2",
+                        "cal_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
+                        "phys_cal_ids": list(range(500, 700)),
+                        "warmup_ids": list(range(500, 600)) if arm in VISUAL_ARMS else [],
+                        "eval_ids": list(range(700, 900)),
+                        "prior_mode": args.prior_mode,
+                        "stratify_on": stratify_on,
+                        "target_probe_rate": target_probe_rate,
+                        "tau_u": tau_u_override,
+                        "model_path": model_path,
+                        "feature_caches": fcaches,
+                        "out_jsonl": str(out_dir / "raw" / f"hold_{int(t_h)}s_{arm}_s{s}.jsonl"),
+                        "resume": args.resume,
+                    })
 
     t0 = time.perf_counter()
     res = _execute_jobs(jobs, workers=args.workers)
@@ -406,6 +637,9 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
         "stage": args.stage,
         "sigma_real": sigma_real,
         "prior_mode": args.prior_mode,
+        "stratify_on": stratify_on,
+        "target_probe_rate": target_probe_rate,
+        "tau_u_override": tau_u_override,
         "n_jobs": len(jobs),
         "wall_sec": round(time.perf_counter() - t0, 2),
         "jobs": res,
@@ -413,7 +647,7 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="CertGrip 2.0 Wave 2 Unified Experiment Runner")
+    p = argparse.ArgumentParser(description="CertGrip 2.0 Wave 2/3 Unified Experiment Runner")
     p.add_argument(
         "--stage",
         required=True,
@@ -424,10 +658,11 @@ def build_parser() -> argparse.ArgumentParser:
             "run_pilot",
             "run_id_v2",
             "run_shift_v2",
+            "run_probe_pareto",
             "run_hold_ablation",
         ],
     )
-    p.add_argument("--out-dir", default="results/v5_wave2")
+    p.add_argument("--out-dir", default="results/v5_wave3_1")
     p.add_argument("--cache-dir", default="results/v5_wave2/cache")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seeds", default="0,1,2,3,4")
@@ -435,6 +670,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     p.add_argument("--sigma-real", type=float, default=None)
     p.add_argument("--prior-mode", choices=["vision", "synthetic"], default="vision")
+    p.add_argument("--target-probe-rate", type=float, default=0.50)
+    p.add_argument("--tau-u", type=float, default=None)
+    p.add_argument("--stratify-on", choices=["mu_vis", "mu_hat"], default="mu_vis")
     p.add_argument("--pilot-only", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--no-resume", dest="resume", action="store_false", default=True)

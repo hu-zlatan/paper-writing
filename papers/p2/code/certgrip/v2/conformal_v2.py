@@ -6,12 +6,13 @@ Implements:
   - Anti-windup when grip force is capped by the fragility ceiling f_crush_safe.
   - Two-finger static equilibrium grip force law: F_n = min(f_crush_safe, max(f_min, lam * Ft_eff / (2 * mu_hat))).
   - Conflict-aware asymmetric log-normal visual-tactile friction fusion (robust to visual surface contamination)
-    and selective probing gate.
+    and causally calibrated selective probing gate.
 """
 from __future__ import annotations
 
 import dataclasses
 import math
+from typing import Sequence
 
 import numpy as np
 
@@ -34,7 +35,7 @@ class DtACIConfig:
     q_edges: tuple[float, ...] = (0.42, 0.65)
 
 
-def fit_quantile_edges(mu_hats: np.ndarray, n_strata: int = 3) -> tuple[float, ...]:
+def fit_quantile_edges(mu_hats: Sequence[float] | np.ndarray, n_strata: int = 3) -> tuple[float, ...]:
     """Fit equal-frequency stratum cut points on a calibration array of mu_hat (no test leakage)."""
     arr = np.asarray(mu_hats, dtype=np.float64)
     if n_strata <= 1 or arr.size == 0:
@@ -42,6 +43,17 @@ def fit_quantile_edges(mu_hats: np.ndarray, n_strata: int = 3) -> tuple[float, .
     qs = np.linspace(0.0, 1.0, n_strata + 1)[1:-1]
     edges = np.quantile(arr, qs)
     return tuple(float(x) for x in edges)
+
+
+def fit_probe_tau_u(sigma_log_mus: Sequence[float] | np.ndarray, target_probe_rate: float = 0.50) -> float:
+    """Fit causal uncertainty threshold tau_u on calibration sigma_log_mu so P(sigma > tau_u) ~= target_probe_rate."""
+    rate = float(target_probe_rate)
+    if rate <= 0.0:
+        return float("inf")
+    arr = np.asarray(sigma_log_mus, dtype=np.float64)
+    if rate >= 1.0 or arr.size == 0:
+        return 0.0
+    return float(np.quantile(arr, 1.0 - rate))
 
 
 def _pinball_loss(diff: float, tau: float) -> float:
@@ -245,6 +257,27 @@ def fuse_friction_log_normal(
     return float(min(max(math.exp(log_mu), 0.12), 2.0)), float(sigma_fused)
 
 
+def probe_gate_reason(
+    prior: VisionPriorOutput,
+    ft_static: float,
+    lam: float,
+    tau_u: float = 0.18,
+    tau_f: float = 0.75,
+) -> tuple[bool, str]:
+    """Evaluate selective micro-slip probe gate and return (should_probe, trigger_reason)."""
+    by_u = bool(prior.sigma_log_mu > tau_u)
+    f_est_req = float(lam) * max(float(ft_static), 0.0) / (2.0 * max(prior.mu_vis, 0.10))
+    margin_ratio = f_est_req / max(prior.f_crush_safe, 1.0)
+    by_f = bool(margin_ratio > tau_f)
+    if by_u and by_f:
+        return True, "both"
+    if by_u:
+        return True, "tau_u"
+    if by_f:
+        return True, "tau_f"
+    return False, "none"
+
+
 def should_probe_gate(
     prior: VisionPriorOutput,
     ft_static: float,
@@ -253,8 +286,4 @@ def should_probe_gate(
     tau_f: float = 0.75,
 ) -> bool:
     """Trigger micro-slip probe if visual friction uncertainty is high OR required force nears fragility ceiling."""
-    if prior.sigma_log_mu > tau_u:
-        return True
-    f_est_req = float(lam) * max(float(ft_static), 0.0) / (2.0 * max(prior.mu_vis, 0.10))
-    margin_ratio = f_est_req / max(prior.f_crush_safe, 1.0)
-    return bool(margin_ratio > tau_f)
+    return probe_gate_reason(prior=prior, ft_static=ft_static, lam=lam, tau_u=tau_u, tau_f=tau_f)[0]
