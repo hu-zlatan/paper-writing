@@ -1,0 +1,92 @@
+# Stage 9 — Pre-Registered Experimental Protocol for CertGrip 2.0
+version: "2.0.1"
+frozen_at: "2026-12-21"
+revision_note: "Aligned lam_init (1.80), conflict_z_thresh (1.25), crush_consec_steps (5 = 10 ms), and 524-d RGB-D feature concat from Wave 1.1/1.2 pilot_v2 calibration."
+target_venue: "CoRL 2027"
+fallback_venues: ["IEEE RA-L", "TMLR"]
+
+pools:
+  id_v2:
+    n_objects: 1100
+    splits:
+      train: [0, 400]
+      val: [400, 500]
+      cal: [500, 700]
+      test: [700, 1100]
+  shift_v2:
+    n_objects: 600
+    shifts: ["S1_low_mu", "S2_high_contam", "S3_strong_dist"]
+  pilot_v2:
+    n_objects: 40
+
+simulation:
+  dt: 0.002
+  control_hz: 100
+  f_start_n: 1.0
+  f_min_n: 1.0
+  f_actuator_max_n: 80.0
+  actuator_ramp_ms: 20
+  peak_hold_decay: 0.90
+  crush_consec_steps: 5
+  crush_spike_mult: 1.15
+  t_hold_primary_s: 15.0
+  n_events_primary: 5
+  t_hold_ablation_s: [1.0, 5.0, 15.0, 30.0]
+  slip_delta_t_m: 0.002
+  slip_rot_t_deg: 3.0
+  p_contamination: 0.20
+  contam_mu_range: [0.22, 0.35]
+
+conformal:
+  alpha: 0.10
+  n_strata: 3
+  etas: [0.05, 0.15, 0.35]
+  gamma: 2.0
+  sigma_weight: 0.05
+  lam_init: 1.80
+  lam_min: 1.05
+  lam_max: 4.00
+  conflict_z_thresh: 1.25
+
+selective_probing:
+  tau_u: 0.18
+  tau_f: 0.75
+  sigma_real_source: "sparsh_tacbench"
+
+vision_prior:
+  backbone: "resnet18"
+  backbone_frozen: true
+  rgb_feat_dim: 512
+  depth_geom_dim: 12
+  total_feat_dim: 524
+  image_size: [128, 128]
+  seeds: [0, 1, 2, 3, 4]
+
+arms:
+  - "CertGrip2"
+  - "CG2-NoProbe"
+  - "CG2-AlwaysProbe"
+  - "CG2-Marginal"
+  - "Khamis2021"
+  - "FixedConservative"
+
+real_datasets:
+  sparsh_gelsight:
+    url: "https://huggingface.co/datasets/facebook/gelsight-force-estimation"
+    license: "CC-BY-NC-4.0"
+    purpose: "calibrate_sigma_real"
+  sparsh_digit:
+    url: "https://huggingface.co/datasets/facebook/digit-force-estimation"
+    license: "CC-BY-NC-4.0"
+    purpose: "calibrate_sigma_real"
+  zenha_iros2021:
+    url: "https://github.com/ARQ-CRISP/slip_detection_dataset_2021"
+    license: "BSD-3-Clause"
+    purpose: "replay_free_online_calibration_eval"
+
+compute_budget_cu:
+  gpu: "L4"
+  pilot_max_cu: 3
+  single_run_max_cu: 20
+  full_cycle_max_cu: 120
+  require_auto_unassign: true
