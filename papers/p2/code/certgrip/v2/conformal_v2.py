@@ -2,7 +2,8 @@
 
 Implements:
   - Per-stratum replay-free online quantile/margin tracking via DtACI (Gibbs & Candes, 2024) with log-sum-exp
-    numerical stability, unbiased online proxy target, and Fixed-Share weight mixing to prevent drift lock-in.
+    numerical stability, unbiased online proxy target, Fixed-Share weight mixing to prevent drift lock-in,
+    and optional causal hierarchical empirical-Bayes shrinkage toward a replay-free global DtACI bank.
   - Anti-windup when grip force is capped by the fragility ceiling f_crush_safe.
   - Two-finger static equilibrium grip force law: F_n = min(f_crush_safe, max(f_min, lam * Ft_eff / (2 * mu_hat))).
   - Conflict-aware asymmetric log-normal visual-tactile friction fusion (robust to visual surface contamination)
@@ -33,6 +34,7 @@ class DtACIConfig:
     lam_min: float = 1.05
     lam_max: float = 4.00
     q_edges: tuple[float, ...] = (0.42, 0.65)
+    hierarchical_c: float = 0.0
 
 
 def fit_quantile_edges(mu_hats: Sequence[float] | np.ndarray, n_strata: int = 3) -> tuple[float, ...]:
@@ -66,7 +68,7 @@ def _pinball_loss(diff: float, tau: float) -> float:
 
 
 class MondrianDtACI:
-    """Replay-free, friction-stratified online safety-margin tracker with O(K * |E|) memory."""
+    """Replay-free, friction-stratified online safety-margin tracker with O((K + 1) * |E|) memory."""
 
     def __init__(self, cfg: DtACIConfig | None = None):
         self.cfg = cfg if cfg is not None else DtACIConfig()
@@ -79,14 +81,19 @@ class MondrianDtACI:
             )
         if len(self.cfg.etas) == 0:
             raise ValueError("etas must be non-empty")
+        if float(self.cfg.hierarchical_c) < 0.0 or not math.isfinite(float(self.cfg.hierarchical_c)):
+            raise ValueError(f"hierarchical_c must be finite and >= 0, got {self.cfg.hierarchical_c}")
 
         self.k_count = int(self.cfg.n_strata)
         self.e_count = len(self.cfg.etas)
         self.etas = np.asarray(self.cfg.etas, dtype=np.float64)
+        self.hierarchical_c = float(self.cfg.hierarchical_c)
 
-        # State arrays: strictly O(K * |E|), zero replay buffer.
+        # State arrays: strictly O((K + 1) * |E|), zero replay buffer.
         self.expert_lam = np.full((self.k_count, self.e_count), self.cfg.lam_init, dtype=np.float64)
         self.log_weights = np.zeros((self.k_count, self.e_count), dtype=np.float64)
+        self.global_expert_lam = np.full(self.e_count, self.cfg.lam_init, dtype=np.float64)
+        self.global_log_weights = np.zeros(self.e_count, dtype=np.float64)
 
         # Lightweight running counters for audit_summary (O(K) scalars).
         self.n_total = np.zeros(self.k_count, dtype=np.int64)
@@ -105,28 +112,71 @@ class MondrianDtACI:
                 return idx
         return self.k_count - 1
 
-    def _probs(self, stratum: int) -> np.ndarray:
-        lw = self.log_weights[stratum]
+    @staticmethod
+    def _softmax_log_weights(lw: np.ndarray) -> np.ndarray:
         shifted = lw - float(np.max(lw))
         w = np.exp(shifted)
         return w / float(np.sum(w))
 
+    def _probs(self, stratum: int) -> np.ndarray:
+        return self._softmax_log_weights(self.log_weights[stratum])
+
+    def _global_probs(self) -> np.ndarray:
+        return self._softmax_log_weights(self.global_log_weights)
+
+    def _shrinkage_weight(self, stratum: int) -> float:
+        """Causal shrinkage weight beta_k = c / (n_k^unc + c) using only past uncapped counts."""
+        if self.hierarchical_c <= 0.0 or self.k_count <= 1:
+            return 0.0
+        n_k = float(self.n_uncapped[stratum])
+        return float(self.hierarchical_c / (n_k + self.hierarchical_c))
+
+    def _effective_lambda(self, stratum: int) -> float:
+        lam_k = float(np.dot(self._probs(stratum), self.expert_lam[stratum]))
+        beta = self._shrinkage_weight(stratum)
+        if beta > 0.0:
+            lam_g = float(np.dot(self._global_probs(), self.global_expert_lam))
+            lam = (1.0 - beta) * lam_k + beta * lam_g
+        else:
+            lam = lam_k
+        return float(min(max(lam, self.cfg.lam_min), self.cfg.lam_max))
+
+    def _step_expert_bank(
+        self,
+        expert_lam: np.ndarray,
+        log_weights: np.ndarray,
+        err: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        probs = self._softmax_log_weights(log_weights)
+        lam_curr = float(np.dot(probs, expert_lam))
+        tau = 1.0 - self.cfg.alpha
+        lam_proxy = lam_curr + self.cfg.proxy_scale * err
+        losses = np.array(
+            [_pinball_loss(lam_proxy - float(expert_lam[i]), tau) for i in range(self.e_count)],
+            dtype=np.float64,
+        )
+        log_unnorm = np.log(np.maximum(probs, 1e-12)) - self.cfg.gamma * losses
+        log_unnorm -= float(np.max(log_unnorm))
+        p_exp = np.exp(log_unnorm)
+        p_exp /= float(np.sum(p_exp))
+        sw = self.cfg.sigma_weight
+        p_new = (1.0 - sw) * p_exp + (sw / self.e_count)
+        new_lw = np.log(np.maximum(p_new, 1e-12))
+        new_lam = np.clip(expert_lam + self.etas * err, self.cfg.lam_min, self.cfg.lam_max)
+        return new_lam, new_lw
+
     def get_lambda(self, mu_hat: float) -> tuple[float, int]:
-        """Return aggregated safety margin lambda_k and its stratum index k."""
+        """Return aggregated safety margin lambda_k (with optional causal hierarchical shrinkage) and stratum k."""
         k = self.stratum_of(mu_hat)
-        probs = self._probs(k)
-        lam = float(np.dot(probs, self.expert_lam[k]))
-        lam = float(min(max(lam, self.cfg.lam_min), self.cfg.lam_max))
-        return lam, k
+        return self._effective_lambda(k), k
 
     def update(self, stratum: int, slip: bool, capped_by_crush: bool) -> dict:
-        """Update stratum experts from binary slip feedback with fragility anti-windup."""
+        """Update stratum (and optional global) experts from binary slip feedback with fragility anti-windup."""
         k = int(stratum)
         if k < 0 or k >= self.k_count:
             raise ValueError(f"Invalid stratum {k} for n_strata={self.k_count}")
 
-        probs = self._probs(k)
-        lam_curr = float(np.dot(probs, self.expert_lam[k]))
+        lam_curr = self._effective_lambda(k)
         self.n_total[k] += 1
         self.lam_sum[k] += lam_curr
         if slip:
@@ -147,32 +197,16 @@ class MondrianDtACI:
             self.n_slips_uncapped[k] += 1
 
         err = (1.0 if slip else 0.0) - self.cfg.alpha
-        tau = 1.0 - self.cfg.alpha
-        # Zero-mean unbiased online proxy target at target slip rate p == alpha:
-        # E[lam_proxy - lam_curr | P(slip) = alpha] = proxy_scale * (alpha - alpha) = 0.
-        lam_proxy = lam_curr + self.cfg.proxy_scale * err
-        losses = np.array(
-            [_pinball_loss(lam_proxy - float(self.expert_lam[k, i]), tau) for i in range(self.e_count)],
-            dtype=np.float64,
-        )
+        new_lam, new_lw = self._step_expert_bank(self.expert_lam[k], self.log_weights[k], err)
+        self.expert_lam[k] = new_lam
+        self.log_weights[k] = new_lw
 
-        # Exponentiated gradient in log-space + Fixed-Share mixing for non-stationary drift.
-        log_unnorm = np.log(np.maximum(probs, 1e-12)) - self.cfg.gamma * losses
-        log_unnorm -= float(np.max(log_unnorm))
-        p_exp = np.exp(log_unnorm)
-        p_exp /= float(np.sum(p_exp))
-        sw = self.cfg.sigma_weight
-        p_new = (1.0 - sw) * p_exp + (sw / self.e_count)
-        self.log_weights[k] = np.log(np.maximum(p_new, 1e-12))
+        if self.hierarchical_c > 0.0 and self.k_count > 1:
+            g_lam, g_lw = self._step_expert_bank(self.global_expert_lam, self.global_log_weights, err)
+            self.global_expert_lam = g_lam
+            self.global_log_weights = g_lw
 
-        # Per-expert ACI update clipped to [lam_min, lam_max].
-        self.expert_lam[k] = np.clip(
-            self.expert_lam[k] + self.etas * err,
-            self.cfg.lam_min,
-            self.cfg.lam_max,
-        )
-
-        lam_after = float(np.dot(self._probs(k), self.expert_lam[k]))
+        lam_after = self._effective_lambda(k)
         self.lam_min_seen[k] = min(float(self.lam_min_seen[k]), lam_after)
         self.lam_max_seen[k] = max(float(self.lam_max_seen[k]), lam_after)
         return {
@@ -183,7 +217,7 @@ class MondrianDtACI:
         }
 
     def audit_summary(self) -> dict:
-        """Return per-stratum counts, empirical slip rates, and average margins."""
+        """Return per-stratum counts, empirical slip rates, average margins, and hierarchical shrinkage state."""
         strata = {}
         eta_min = float(np.min(self.etas))
         for k in range(self.k_count):
@@ -196,10 +230,19 @@ class MondrianDtACI:
                 "slip_rate_total": float(self.n_slips_total[k] / nt) if nt > 0 else 0.0,
                 "slip_rate_uncapped": float(self.n_slips_uncapped[k] / nu) if nu > 0 else 0.0,
                 "mean_lambda": float(self.lam_sum[k] / nt) if nt > 0 else float(self.cfg.lam_init),
-                "current_lambda": float(np.dot(self._probs(k), self.expert_lam[k])),
+                "current_lambda": self._effective_lambda(k),
+                "shrinkage_beta": self._shrinkage_weight(k),
                 "rate_bound_ref": float(span / (eta_min * max(1, nu))),
             }
-        return {"alpha": self.cfg.alpha, "n_strata": self.k_count, "strata": strata}
+        out: dict = {
+            "alpha": self.cfg.alpha,
+            "n_strata": self.k_count,
+            "hierarchical_c": self.hierarchical_c,
+            "strata": strata,
+        }
+        if self.hierarchical_c > 0.0 and self.k_count > 1:
+            out["global_lambda"] = float(np.dot(self._global_probs(), self.global_expert_lam))
+        return out
 
 
 def compute_grip_force(

@@ -1,4 +1,4 @@
-"""CertGrip 2.0 visual uncertainty prior: frozen ResNet-18 RGB + 12-d Depth geometry + 5-seed heteroscedastic MLP.
+"""CertGrip 2.0 visual uncertainty prior: pluggable frozen RGB backbone (ResNet-18 or DINOv2 ViT-S/14) + 12-d Depth geometry + 5-seed heteroscedastic MLP.
 
 Design constraints:
 - Zero top-level PyTorch/torchvision imports so CPU-only CI runs cleanly without GPU packages.
@@ -11,18 +11,30 @@ from __future__ import annotations
 import dataclasses
 import math
 import pathlib
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 
 from .objects import MATERIAL_NAMES, VisionPriorOutput, sample_instance_v2
 
+SUPPORTED_BACKBONES: tuple[str, ...] = ("resnet18", "dinov2_vits14")
+BACKBONE_RGB_DIMS: dict[str, int] = {
+    "resnet18": 512,
+    "dinov2_vits14": 384,
+}
 RGB_FEAT_DIM = 512
 DEPTH_FEAT_DIM = 12
 TOTAL_FEAT_DIM = RGB_FEAT_DIM + DEPTH_FEAT_DIM
 LOGVAR_MIN = -6.0
 LOGVAR_MAX = 0.0
 BETA_NLL = 0.5
+
+
+def expected_feat_dim(backbone: str = "resnet18") -> int:
+    """Return total RGB+Depth feature dimension for a supported visual backbone."""
+    if backbone not in BACKBONE_RGB_DIMS:
+        raise ValueError(f"Unsupported backbone '{backbone}'. Expected one of {SUPPORTED_BACKBONES}")
+    return int(BACKBONE_RGB_DIMS[backbone] + DEPTH_FEAT_DIM)
 
 
 def _gelu_tanh_np(x: np.ndarray) -> np.ndarray:
@@ -66,6 +78,15 @@ def extract_depth_geom_features(depth: np.ndarray) -> np.ndarray:
     return np.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
+def _validate_rgb_batch(rgb_batch: np.ndarray) -> np.ndarray:
+    arr = np.asarray(rgb_batch, dtype=np.uint8)
+    if arr.ndim == 3:
+        arr = arr[None, ...]
+    if arr.ndim != 4 or arr.shape[-1] != 3:
+        raise ValueError(f"Expected rgb_batch shape (N, H, W, 3), got {arr.shape}")
+    return arr
+
+
 def extract_rgb_resnet18_features(
     rgb_batch: np.ndarray,
     device: str = "cuda",
@@ -75,12 +96,7 @@ def extract_rgb_resnet18_features(
     import torch
     import torchvision.models as tv_models
 
-    arr = np.asarray(rgb_batch, dtype=np.uint8)
-    if arr.ndim == 3:
-        arr = arr[None, ...]
-    if arr.ndim != 4 or arr.shape[-1] != 3:
-        raise ValueError(f"Expected rgb_batch shape (N, H, W, 3), got {arr.shape}")
-
+    arr = _validate_rgb_batch(rgb_batch)
     dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
     weights = tv_models.ResNet18_Weights.DEFAULT
     backbone = tv_models.resnet18(weights=weights)
@@ -103,6 +119,49 @@ def extract_rgb_resnet18_features(
     return np.concatenate(feats, axis=0)
 
 
+def extract_rgb_dinov2_vits14_features(
+    rgb_batch: np.ndarray,
+    device: str = "cuda",
+    batch_size: int = 64,
+) -> np.ndarray:
+    """Extract frozen DINOv2 ViT-S/14 384-d CLS features from uint8 RGB images (N, H, W, 3)."""
+    import torch
+
+    arr = _validate_rgb_batch(rgb_batch)
+    dev = torch.device(device if (device == "cpu" or torch.cuda.is_available()) else "cpu")
+    backbone = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", trust_repo=True)
+    backbone.eval().to(dev)
+
+    mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32, device=dev).view(1, 3, 1, 1)
+
+    feats = []
+    with torch.no_grad():
+        for start in range(0, len(arr), batch_size):
+            chunk = arr[start : start + batch_size]
+            x = torch.from_numpy(chunk).permute(0, 3, 1, 2).to(dev, dtype=torch.float32) / 255.0
+            if x.shape[-2:] != (224, 224):
+                x = torch.nn.functional.interpolate(x, size=(224, 224), mode="bicubic", align_corners=False)
+            x = (x - mean) / std
+            out = backbone(x)
+            feats.append(out.detach().cpu().numpy().astype(np.float32))
+    return np.concatenate(feats, axis=0)
+
+
+def extract_rgb_features(
+    rgb_batch: np.ndarray,
+    backbone: str = "resnet18",
+    device: str = "cuda",
+    batch_size: int = 64,
+) -> np.ndarray:
+    """Dispatch RGB feature extraction to the requested frozen visual backbone."""
+    if backbone == "resnet18":
+        return extract_rgb_resnet18_features(rgb_batch, device=device, batch_size=batch_size)
+    if backbone == "dinov2_vits14":
+        return extract_rgb_dinov2_vits14_features(rgb_batch, device=device, batch_size=batch_size)
+    raise ValueError(f"Unsupported backbone '{backbone}'. Expected one of {SUPPORTED_BACKBONES}")
+
+
 def build_or_load_feature_cache(
     pool: str,
     obj_ids: Sequence[int],
@@ -114,14 +173,26 @@ def build_or_load_feature_cache(
     t_hold: float = 15.0,
     n_events: int = 5,
     overwrite: bool = False,
+    backbone: str = "resnet18",
 ) -> dict[str, np.ndarray]:
-    """Render wrist RGB-D via MuJoCo EGL, extract 524-d features, and cache to .npz."""
+    """Render wrist RGB-D via MuJoCo EGL, extract (RGB + 12-d depth) features, and cache to .npz."""
     from .sim_v2 import SimV2
+
+    if backbone not in BACKBONE_RGB_DIMS:
+        raise ValueError(f"Unsupported backbone '{backbone}'. Expected one of {SUPPORTED_BACKBONES}")
 
     cpath = pathlib.Path(cache_path)
     if cpath.exists() and not overwrite:
         data = np.load(cpath, allow_pickle=False)
-        return {k: data[k] for k in data.files}
+        loaded = {k: data[k] for k in data.files}
+        exp_dim = expected_feat_dim(backbone)
+        got_dim = int(loaded["features"].shape[1])
+        if got_dim != exp_dim:
+            raise ValueError(
+                f"Feature cache {cpath} has dim={got_dim}, expected {exp_dim} for backbone='{backbone}'. "
+                "Use a backbone-specific cache path or pass overwrite=True."
+            )
+        return loaded
 
     cpath.parent.mkdir(parents=True, exist_ok=True)
     rgbs = []
@@ -150,7 +221,7 @@ def build_or_load_feature_cache(
         fg_ratios.append(float(dfeat[0]))
 
     rgb_arr = np.stack(rgbs, axis=0)
-    rgb_feats = extract_rgb_resnet18_features(rgb_arr, device=device)
+    rgb_feats = extract_rgb_features(rgb_arr, backbone=backbone, device=device)
     depth_arr = np.stack(depth_feats, axis=0)
     features = np.concatenate([rgb_feats, depth_arr], axis=1).astype(np.float32)
 
@@ -163,6 +234,7 @@ def build_or_load_feature_cache(
         "material_idx": np.asarray(mat_ids, dtype=np.int64),
         "rgb_stds": np.asarray(rgb_stds, dtype=np.float32),
         "fg_ratios": np.asarray(fg_ratios, dtype=np.float32),
+        "backbone": np.asarray([backbone]),
     }
     np.savez_compressed(cpath, **payload)
     return payload
@@ -170,7 +242,7 @@ def build_or_load_feature_cache(
 
 @dataclasses.dataclass
 class MemberWeights:
-    """Pure-NumPy parameter snapshot of one heteroscedastic MLP member."""
+    """Pure-NumPy parameter snapshot of one heteroscedastic MLP member (dimension-agnostic)."""
 
     ln_w: np.ndarray
     ln_b: np.ndarray
@@ -182,7 +254,7 @@ class MemberWeights:
     b3: np.ndarray
 
     def forward_np(self, x: np.ndarray) -> np.ndarray:
-        """Forward pass on shape (..., 524) -> (..., 4) matching PyTorch eval() exactly."""
+        """Forward pass on shape (..., D) -> (..., 4) matching PyTorch eval() exactly."""
         arr = np.asarray(x, dtype=np.float32)
         mean = arr.mean(axis=-1, keepdims=True)
         var = ((arr - mean) ** 2).mean(axis=-1, keepdims=True)
@@ -233,7 +305,6 @@ def _train_one_member_torch(
             return self.fc3(h)
 
     model = _Head(x_train.shape[1]).to(dev)
-    # Initialize output bias to empirical target mean and log-variance to prevent step-1 NLL variance blowup
     with torch.no_grad():
         mu_var = max(float(np.var(y_mu_train)), 1e-3)
         c_var = max(float(np.var(y_c_train)), 1e-3)
@@ -260,7 +331,6 @@ def _train_one_member_torch(
         l_mu = 0.5 * (lv_mu + ((t_mu - m_mu) ** 2) * torch.exp(-lv_mu))
         l_c = 0.5 * (lv_c + ((t_c - m_c) ** 2) * torch.exp(-lv_c))
         if beta > 0.0:
-            # Seitzer et al. (ICLR 2022) beta-NLL prevents large-variance samples from vanishing mean gradients
             l_mu = l_mu * torch.exp(beta * lv_mu.detach())
             l_c = l_c * torch.exp(beta * lv_c.detach())
         return (l_mu + l_c).mean()
@@ -319,6 +389,7 @@ class HeteroscedasticPriorEnsemble:
         val_nlls: Sequence[float] = (),
         seed_mu_scales: Sequence[float] | None = None,
         seed_z_crushes: Sequence[float] | None = None,
+        backbone: str = "resnet18",
     ) -> None:
         if not members:
             raise ValueError("HeteroscedasticPriorEnsemble requires at least 1 member")
@@ -327,6 +398,8 @@ class HeteroscedasticPriorEnsemble:
         self.mu_scale = float(mu_scale)
         self.z_crush = float(z_crush)
         self.val_nlls = tuple(float(v) for v in val_nlls)
+        self.backbone = str(backbone)
+        self.feat_dim = int(self.members[0].ln_w.shape[0])
         self.seed_mu_scales = (
             tuple(float(v) for v in seed_mu_scales)
             if seed_mu_scales is not None
@@ -352,6 +425,7 @@ class HeteroscedasticPriorEnsemble:
         batch_size: int = 32,
         lr: float = 1e-3,
         device: str = "cuda",
+        backbone: str = "resnet18",
     ) -> "HeteroscedasticPriorEnsemble":
         y_mu_tr = np.log(np.clip(mu_train, 0.05, 2.0)).astype(np.float32)
         y_c_tr = np.log(np.clip(f_crush_train, 1.0, 100.0)).astype(np.float32)
@@ -368,7 +442,7 @@ class HeteroscedasticPriorEnsemble:
             members.append(w)
             val_nlls.append(vn)
 
-        ens = cls(members=members, seeds=seeds, val_nlls=val_nlls)
+        ens = cls(members=members, seeds=seeds, val_nlls=val_nlls, backbone=backbone)
         ens.calibrate_on_val(x_val, mu_val, f_crush_val)
         return ens
 
@@ -378,7 +452,7 @@ class HeteroscedasticPriorEnsemble:
         if squeeze:
             arr = arr[None, :]
         selected = [self.members[seed_idx]] if seed_idx is not None else self.members
-        outs = np.stack([m.forward_np(arr) for m in selected], axis=0)  # (M, N, 4)
+        outs = np.stack([m.forward_np(arr) for m in selected], axis=0)
         m_mu = outs[:, :, 0]
         v_mu = np.exp(np.clip(outs[:, :, 1], LOGVAR_MIN, LOGVAR_MAX))
         m_c = outs[:, :, 2]
@@ -401,12 +475,10 @@ class HeteroscedasticPriorEnsemble:
         z2_mu = ((y_mu - mean_mu) / np.clip(std_mu, 1e-3, None)) ** 2
         self.mu_scale = float(np.clip(math.sqrt(float(np.mean(z2_mu))), 0.5, 3.0))
 
-        # One-sided residual: positive when predicted log(f_crush) overestimates true log(f_crush)
         over_z_c = (mean_c - y_c) / np.clip(std_c, 1e-3, None)
         q90 = float(np.quantile(over_z_c, 0.90))
         self.z_crush = float(np.clip(q90, 1.28, 2.50))
 
-        # Per-seed calibration so single-seed evaluation is equally calibrated without epistemic variance
         s_mus, s_zs = [], []
         for idx in range(len(self.members)):
             sm_mu, ss_mu, sm_c, ss_c = self._raw_member_stats(x_val, seed_idx=idx)
@@ -418,9 +490,14 @@ class HeteroscedasticPriorEnsemble:
         self.seed_z_crushes = tuple(s_zs)
         return {"mu_scale": self.mu_scale, "z_crush": self.z_crush}
 
-    def predict_prior(self, feat_524: np.ndarray, seed_idx: int | None = None) -> VisionPriorOutput:
-        """Predict VisionPriorOutput from a 524-d RGB-D feature vector (zero privileged labels)."""
-        mean_mu, std_mu, mean_c, std_c = self._raw_member_stats(feat_524, seed_idx=seed_idx)
+    def predict_prior(self, feat: np.ndarray, seed_idx: int | None = None) -> VisionPriorOutput:
+        """Predict VisionPriorOutput from a D-dim RGB-D feature vector (zero privileged labels)."""
+        arr_check = np.asarray(feat, dtype=np.float32)
+        if arr_check.shape[-1] != self.feat_dim:
+            raise ValueError(
+                f"Expected feature dim={self.feat_dim} for backbone='{self.backbone}', got {arr_check.shape[-1]}"
+            )
+        mean_mu, std_mu, mean_c, std_c = self._raw_member_stats(arr_check, seed_idx=seed_idx)
         m_scale = self.seed_mu_scales[seed_idx] if seed_idx is not None else self.mu_scale
         z_c = self.seed_z_crushes[seed_idx] if seed_idx is not None else self.z_crush
         mu_vis = float(np.clip(math.exp(float(mean_mu)), 0.10, 1.50))
@@ -454,9 +531,9 @@ class HeteroscedasticPriorEnsemble:
             "crush_safe_coverage_val": round(float(np.mean(fc_safe <= fc_arr)), 4),
         }
 
-    def predict_single_seed(self, seed_idx: int, feat_524: np.ndarray) -> VisionPriorOutput:
+    def predict_single_seed(self, seed_idx: int, feat: np.ndarray) -> VisionPriorOutput:
         """Predict using one ensemble member (for 5-seed evaluation reporting mean +/- std)."""
-        return self.predict_prior(feat_524, seed_idx=int(seed_idx))
+        return self.predict_prior(feat, seed_idx=int(seed_idx))
 
     def save(self, path: pathlib.Path | str) -> None:
         out = pathlib.Path(path)
@@ -469,6 +546,7 @@ class HeteroscedasticPriorEnsemble:
             "seed_mu_scales": np.asarray(self.seed_mu_scales, dtype=np.float64),
             "seed_z_crushes": np.asarray(self.seed_z_crushes, dtype=np.float64),
             "val_nlls": np.asarray(self.val_nlls, dtype=np.float64),
+            "backbone": np.asarray([self.backbone]),
         }
         for i, m in enumerate(self.members):
             for field in ("ln_w", "ln_b", "w1", "b1", "w2", "b2", "w3", "b3"):
@@ -493,6 +571,7 @@ class HeteroscedasticPriorEnsemble:
                     b3=data[f"m{i}_b3"],
                 )
             )
+        backbone = str(data["backbone"][0]) if "backbone" in data.files else "resnet18"
         return cls(
             members=members,
             seeds=data["seeds"].tolist(),
@@ -501,4 +580,5 @@ class HeteroscedasticPriorEnsemble:
             val_nlls=data["val_nlls"].tolist(),
             seed_mu_scales=data["seed_mu_scales"].tolist() if "seed_mu_scales" in data.files else None,
             seed_z_crushes=data["seed_z_crushes"].tolist() if "seed_z_crushes" in data.files else None,
+            backbone=backbone,
         )

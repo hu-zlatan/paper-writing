@@ -1,6 +1,8 @@
 """Unified CLI runner for CertGrip 2.0 Wave 2/3 experiments (GPU feature cache, 5-seed vision prior, real data, full MuJoCo benchmarks).
 
-Supports stage-by-stage execution and config-fingerprinted JSONL checkpoint resumption so Colab L4 sessions never waste CU.
+Supports stage-by-stage execution, pluggable visual backbones (resnet18, dinov2_vits14),
+causal hierarchical DtACI shrinkage, and config-fingerprinted JSONL checkpoint resumption
+so Colab L4 sessions never waste CU.
 """
 from __future__ import annotations
 
@@ -26,7 +28,11 @@ from certgrip.v2.real_data import (
     eval_zenha_online_replay_free,
     load_zenha_trajectories,
 )
-from certgrip.v2.vision_prior import HeteroscedasticPriorEnsemble, build_or_load_feature_cache
+from certgrip.v2.vision_prior import (
+    SUPPORTED_BACKBONES,
+    HeteroscedasticPriorEnsemble,
+    build_or_load_feature_cache,
+)
 
 VISUAL_ARMS = ("CertGrip2", "CG2-NoProbe", "CG2-AlwaysProbe", "CG2-Marginal")
 STRATIFIED_VISUAL_ARMS = ("CertGrip2", "CG2-NoProbe", "CG2-AlwaysProbe")
@@ -34,10 +40,31 @@ SELECTIVE_PROBE_ARMS = ("CertGrip2", "CG2-Marginal")
 BASELINE_ARMS = ("Khamis2021", "FixedConservative")
 SHIFTS_LIST = ("S1_low_mu", "S2_high_contam", "S3_strong_dist")
 PARETO_PROBE_RATES = (0.0, 0.25, 0.50, 0.75)
+W32_ABLATION_CONFIGS: tuple[tuple[str, str, float], ...] = (
+    ("r18_h0", "resnet18", 0.0),
+    ("r18_h10", "resnet18", 10.0),
+    ("dino_h0", "dinov2_vits14", 0.0),
+    ("dino_h10", "dinov2_vits14", 10.0),
+)
 
 
 def _parse_seeds(raw: str) -> list[int]:
     return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
+def _feature_cache_filename(pool: str, shift: str | None = None, backbone: str = "resnet18") -> str:
+    """Return cache filename; resnet18 preserves legacy Wave 2/3.1 names, other backbones append suffix."""
+    suffix = "" if backbone == "resnet18" else f"_{backbone}"
+    if shift:
+        return f"features_{pool}_{shift}{suffix}.npz"
+    return f"features_{pool}{suffix}.npz"
+
+
+def _model_filename(pilot_only: bool = False, backbone: str = "resnet18") -> str:
+    """Return prior ensemble filename; resnet18 preserves legacy Wave 2/3.1 names."""
+    suffix = "" if backbone == "resnet18" else f"_{backbone}"
+    stem = "vision_prior_pilot" if pilot_only else "vision_prior_5seed"
+    return f"{stem}{suffix}.npz"
 
 
 def _assign_stratum(val: float, q_edges: Sequence[float]) -> int:
@@ -161,19 +188,20 @@ def _summarize_rows(
     return out
 
 
-def _make_tracker(arm: str, q_edges: tuple[float, ...]) -> MondrianDtACI:
+def _make_tracker(arm: str, q_edges: tuple[float, ...], hierarchical_c: float = 0.0) -> MondrianDtACI:
     """Build MondrianDtACI tracker matching arm stratification (safe for non-visual arms with empty q_edges)."""
     if arm == "CG2-Marginal" or arm not in VISUAL_ARMS:
-        return MondrianDtACI(DtACIConfig(n_strata=1, q_edges=()))
+        return MondrianDtACI(DtACIConfig(n_strata=1, q_edges=(), hierarchical_c=0.0))
     if q_edges:
-        return MondrianDtACI(DtACIConfig(n_strata=3, q_edges=q_edges))
-    return MondrianDtACI(DtACIConfig(n_strata=3))
+        return MondrianDtACI(DtACIConfig(n_strata=3, q_edges=q_edges, hierarchical_c=float(hierarchical_c)))
+    return MondrianDtACI(DtACIConfig(n_strata=3, hierarchical_c=float(hierarchical_c)))
 
 
 def _build_config_sig(job: dict[str, Any]) -> str:
     return (
-        f"w3.1|arm={job['arm']}|s={int(job['seed_idx'])}|th={float(job['t_hold']):.2f}"
+        f"w3.2|arm={job['arm']}|s={int(job['seed_idx'])}|th={float(job['t_hold']):.2f}"
         f"|ne={int(job['n_events'])}|sr={float(job['sigma_real']):.6f}|pm={job['prior_mode']}"
+        f"|bb={job.get('backbone', 'resnet18')}|hc={float(job.get('hierarchical_c', 0.0)):.3f}"
         f"|st={job.get('stratify_on', 'mu_vis')}|tpr={float(job.get('target_probe_rate', 0.50)):.4f}"
         f"|tu={job.get('tau_u', None)}"
     )
@@ -193,6 +221,8 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
     warmup_ids: list[int] = list(job["warmup_ids"])
     eval_ids: list[int] = list(job["eval_ids"])
     prior_mode: str = job["prior_mode"]
+    backbone: str = str(job.get("backbone", "resnet18"))
+    hierarchical_c: float = float(job.get("hierarchical_c", 0.0))
     stratify_on: str = str(job.get("stratify_on", "mu_vis"))
     target_probe_rate: float = float(job.get("target_probe_rate", 0.50))
     tau_u_override = job.get("tau_u", None)
@@ -207,6 +237,8 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
                 "job_key": job["job_key"],
                 "skipped_cached": True,
                 "config_sig": config_sig,
+                "backbone": backbone,
+                "hierarchical_c": hierarchical_c,
                 "tau_u": existing[0].get("tau_u"),
                 "target_probe_rate": target_probe_rate,
                 "stratify_on": stratify_on,
@@ -267,7 +299,7 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
 
     tau_u_json: float | None = None if not math.isfinite(tau_u) else round(float(tau_u), 6)
     phys_q_edges_json = [round(float(x), 6) for x in phys_q_edges]
-    tracker = _make_tracker(arm, q_edges)
+    tracker = _make_tracker(arm, q_edges, hierarchical_c=hierarchical_c)
 
     # Optional sequential warmup on calibration split (id_v2 500..700)
     for wid in warmup_ids:
@@ -299,6 +331,8 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
             row["seed_idx"] = seed_idx
             row["shift"] = shift or "none"
             row["t_hold"] = t_hold
+            row["backbone"] = backbone
+            row["hierarchical_c"] = hierarchical_c
             row["tau_u"] = tau_u_json
             row["target_probe_rate"] = target_probe_rate
             row["stratify_on"] = stratify_on
@@ -308,12 +342,14 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
                 if not math.isfinite(float(row[k])):
                     raise RuntimeError(f"Non-finite metric {k}={row[k]} on job={job['job_key']} oid={oid}")
             eval_rows.append(row)
-            fh.write(json.dumps(row) + "\n")
+            fh.write(json.dumps(row, allow_nan=False) + "\n")
 
     job_res: dict[str, Any] = {
         "job_key": job["job_key"],
         "skipped_cached": False,
         "config_sig": config_sig,
+        "backbone": backbone,
+        "hierarchical_c": hierarchical_c,
         "tau_u": tau_u_json,
         "target_probe_rate": target_probe_rate,
         "stratify_on": stratify_on,
@@ -329,14 +365,26 @@ def _run_stream_job(job: dict[str, Any]) -> dict[str, Any]:
 def _stage_render_cache(args: argparse.Namespace) -> dict[str, Any]:
     cdir = pathlib.Path(args.cache_dir)
     cdir.mkdir(parents=True, exist_ok=True)
-    report: dict[str, Any] = {}
+    backbone = str(args.backbone)
+    report: dict[str, Any] = {"backbone": backbone}
     targets: list[tuple[str, str | None, list[int], str]] = []
     if args.pilot_only:
-        targets.append(("pilot_v2", None, list(range(POOLS_V2["pilot_v2"])), "features_pilot_v2.npz"))
+        targets.append(
+            ("pilot_v2", None, list(range(POOLS_V2["pilot_v2"])), _feature_cache_filename("pilot_v2", None, backbone))
+        )
     else:
-        targets.append(("id_v2", None, list(range(POOLS_V2["id_v2"])), "features_id_v2.npz"))
+        targets.append(
+            ("id_v2", None, list(range(POOLS_V2["id_v2"])), _feature_cache_filename("id_v2", None, backbone))
+        )
         for sh in SHIFTS_LIST:
-            targets.append(("shift_v2", sh, list(range(POOLS_V2["shift_v2"])), f"features_shift_v2_{sh}.npz"))
+            targets.append(
+                (
+                    "shift_v2",
+                    sh,
+                    list(range(POOLS_V2["shift_v2"])),
+                    _feature_cache_filename("shift_v2", sh, backbone),
+                )
+            )
 
     for pool, sh, oids, fname in targets:
         t0 = time.perf_counter()
@@ -349,9 +397,11 @@ def _stage_render_cache(args: argparse.Namespace) -> dict[str, Any]:
             t_hold=5.0 if args.pilot_only else 15.0,
             n_events=3 if args.pilot_only else 5,
             overwrite=args.overwrite,
+            backbone=backbone,
         )
         dt = time.perf_counter() - t0
         report[fname] = {
+            "backbone": backbone,
             "n_objects": int(len(payload["obj_ids"])),
             "feat_dim": int(payload["features"].shape[1]),
             "min_rgb_std": round(float(payload["rgb_stds"].min()), 3),
@@ -366,16 +416,17 @@ def _stage_render_cache(args: argparse.Namespace) -> dict[str, Any]:
 def _stage_train_vision(args: argparse.Namespace) -> dict[str, Any]:
     cdir = pathlib.Path(args.cache_dir)
     seeds = _parse_seeds(args.seeds)
+    backbone = str(args.backbone)
     if args.pilot_only:
-        data = np.load(cdir / "features_pilot_v2.npz", allow_pickle=False)
+        data = np.load(cdir / _feature_cache_filename("pilot_v2", None, backbone), allow_pickle=False)
         x_tr, mu_tr, fc_tr = data["features"][:28], data["mu"][:28], data["f_crush"][:28]
         x_va, mu_va, fc_va = data["features"][28:], data["mu"][28:], data["f_crush"][28:]
-        model_path = cdir / "vision_prior_pilot.npz"
+        model_path = cdir / _model_filename(pilot_only=True, backbone=backbone)
     else:
-        data = np.load(cdir / "features_id_v2.npz", allow_pickle=False)
+        data = np.load(cdir / _feature_cache_filename("id_v2", None, backbone), allow_pickle=False)
         x_tr, mu_tr, fc_tr = data["features"][:400], data["mu"][:400], data["f_crush"][:400]
         x_va, mu_va, fc_va = data["features"][400:500], data["mu"][400:500], data["f_crush"][400:500]
-        model_path = cdir / "vision_prior_5seed.npz"
+        model_path = cdir / _model_filename(pilot_only=False, backbone=backbone)
 
     t0 = time.perf_counter()
     ens = HeteroscedasticPriorEnsemble.fit(
@@ -388,11 +439,14 @@ def _stage_train_vision(args: argparse.Namespace) -> dict[str, Any]:
         seeds=seeds,
         epochs=args.epochs,
         device=args.device,
+        backbone=backbone,
     )
     ens.save(model_path)
     dt = time.perf_counter() - t0
     diag = ens.val_diagnostics(x_va, mu_va, fc_va)
     return {
+        "backbone": backbone,
+        "feat_dim": int(x_tr.shape[1]),
         "model_path": str(model_path),
         "seeds": list(ens.seeds),
         "val_nlls": [round(v, 4) for v in ens.val_nlls],
@@ -460,11 +514,13 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
     target_probe_rate = float(args.target_probe_rate)
     tau_u_override = args.tau_u
     stratify_on = str(args.stratify_on)
+    backbone = str(args.backbone)
+    hierarchical_c = float(args.hierarchical_c)
     jobs: list[dict[str, Any]] = []
 
     if args.stage == "run_pilot":
-        model_path = str(cdir / "vision_prior_pilot.npz")
-        fcaches = {"pilot_v2": str(cdir / "features_pilot_v2.npz")}
+        model_path = str(cdir / _model_filename(pilot_only=True, backbone=backbone))
+        fcaches = {"pilot_v2": str(cdir / _feature_cache_filename("pilot_v2", None, backbone))}
         for arm in ALL_ARMS:
             jobs.append({
                 "job_key": f"pilot_v2|{arm}|s0",
@@ -481,6 +537,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                 "warmup_ids": [],
                 "eval_ids": list(range(40)),
                 "prior_mode": args.prior_mode,
+                "backbone": backbone,
+                "hierarchical_c": hierarchical_c,
                 "stratify_on": stratify_on,
                 "target_probe_rate": target_probe_rate,
                 "tau_u": tau_u_override,
@@ -490,8 +548,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                 "resume": args.resume,
             })
     elif args.stage == "run_id_v2":
-        model_path = str(cdir / "vision_prior_5seed.npz")
-        fcaches = {"id_v2": str(cdir / "features_id_v2.npz")}
+        model_path = str(cdir / _model_filename(pilot_only=False, backbone=backbone))
+        fcaches = {"id_v2": str(cdir / _feature_cache_filename("id_v2", None, backbone))}
         for arm in ALL_ARMS:
             arm_seeds = seeds if arm in VISUAL_ARMS else [0]
             for s in arm_seeds:
@@ -510,6 +568,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                     "warmup_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
                     "eval_ids": list(range(700, 1100)),
                     "prior_mode": args.prior_mode,
+                    "backbone": backbone,
+                    "hierarchical_c": hierarchical_c,
                     "stratify_on": stratify_on,
                     "target_probe_rate": target_probe_rate,
                     "tau_u": tau_u_override,
@@ -519,11 +579,11 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                     "resume": args.resume,
                 })
     elif args.stage == "run_shift_v2":
-        model_path = str(cdir / "vision_prior_5seed.npz")
+        model_path = str(cdir / _model_filename(pilot_only=False, backbone=backbone))
         for sh in SHIFTS_LIST:
             fcaches = {
-                "id_v2": str(cdir / "features_id_v2.npz"),
-                "shift_v2": str(cdir / f"features_shift_v2_{sh}.npz"),
+                "id_v2": str(cdir / _feature_cache_filename("id_v2", None, backbone)),
+                "shift_v2": str(cdir / _feature_cache_filename("shift_v2", sh, backbone)),
             }
             for arm in ALL_ARMS:
                 arm_seeds = seeds if arm in VISUAL_ARMS else [0]
@@ -543,6 +603,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "warmup_ids": list(range(500, 700)) if arm in VISUAL_ARMS else [],
                         "eval_ids": list(range(600)),
                         "prior_mode": args.prior_mode,
+                        "backbone": backbone,
+                        "hierarchical_c": hierarchical_c,
                         "stratify_on": stratify_on,
                         "target_probe_rate": target_probe_rate,
                         "tau_u": tau_u_override,
@@ -552,14 +614,14 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "resume": args.resume,
                     })
     elif args.stage == "run_probe_pareto":
-        model_path = str(cdir / "vision_prior_5seed.npz")
+        model_path = str(cdir / _model_filename(pilot_only=False, backbone=backbone))
         pareto_regimes = [
             (
                 "id_v2",
                 "id_v2",
                 None,
                 list(range(700, 1100)),
-                {"id_v2": str(cdir / "features_id_v2.npz")},
+                {"id_v2": str(cdir / _feature_cache_filename("id_v2", None, backbone))},
             ),
             (
                 "shift_S2",
@@ -567,8 +629,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                 "S2_high_contam",
                 list(range(600)),
                 {
-                    "id_v2": str(cdir / "features_id_v2.npz"),
-                    "shift_v2": str(cdir / "features_shift_v2_S2_high_contam.npz"),
+                    "id_v2": str(cdir / _feature_cache_filename("id_v2", None, backbone)),
+                    "shift_v2": str(cdir / _feature_cache_filename("shift_v2", "S2_high_contam", backbone)),
                 },
             ),
         ]
@@ -591,6 +653,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "warmup_ids": list(range(500, 700)),
                         "eval_ids": ev_ids,
                         "prior_mode": args.prior_mode,
+                        "backbone": backbone,
+                        "hierarchical_c": hierarchical_c,
                         "stratify_on": stratify_on,
                         "target_probe_rate": rate,
                         "tau_u": None,
@@ -600,8 +664,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "resume": args.resume,
                     })
     elif args.stage == "run_hold_ablation":
-        model_path = str(cdir / "vision_prior_5seed.npz")
-        fcaches = {"id_v2": str(cdir / "features_id_v2.npz")}
+        model_path = str(cdir / _model_filename(pilot_only=False, backbone=backbone))
+        fcaches = {"id_v2": str(cdir / _feature_cache_filename("id_v2", None, backbone))}
         hold_configs = [(1.0, 1), (5.0, 3), (15.0, 5), (30.0, 10)]
         for t_h, n_ev in hold_configs:
             for arm in ALL_ARMS:
@@ -622,12 +686,57 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
                         "warmup_ids": list(range(500, 600)) if arm in VISUAL_ARMS else [],
                         "eval_ids": list(range(700, 900)),
                         "prior_mode": args.prior_mode,
+                        "backbone": backbone,
+                        "hierarchical_c": hierarchical_c,
                         "stratify_on": stratify_on,
                         "target_probe_rate": target_probe_rate,
                         "tau_u": tau_u_override,
                         "model_path": model_path,
                         "feature_caches": fcaches,
                         "out_jsonl": str(out_dir / "raw" / f"hold_{int(t_h)}s_{arm}_s{s}.jsonl"),
+                        "resume": args.resume,
+                    })
+    elif args.stage == "run_w32_ablation":
+        # 2x2 factorial ablation (backbone in {resnet18, dinov2_vits14} x hierarchical_c in {0.0, 10.0})
+        # across id_v2 and shift_v2/S2_high_contam x 5 seeds = 40 MuJoCo jobs.
+        w32_regimes = [
+            ("id_v2", "id_v2", None, list(range(700, 1100))),
+            ("shift_S2", "shift_v2", "S2_high_contam", list(range(600))),
+        ]
+        for reg_tag, pool_name, sh_name, ev_ids in w32_regimes:
+            for cfg_tag, cfg_bb, cfg_hc in W32_ABLATION_CONFIGS:
+                cfg_model = str(cdir / _model_filename(pilot_only=False, backbone=cfg_bb))
+                if sh_name is None:
+                    cfg_fcaches = {"id_v2": str(cdir / _feature_cache_filename("id_v2", None, cfg_bb))}
+                else:
+                    cfg_fcaches = {
+                        "id_v2": str(cdir / _feature_cache_filename("id_v2", None, cfg_bb)),
+                        "shift_v2": str(cdir / _feature_cache_filename("shift_v2", sh_name, cfg_bb)),
+                    }
+                for s in seeds:
+                    jobs.append({
+                        "job_key": f"w32|{reg_tag}|{cfg_tag}|s{s}",
+                        "pool": pool_name,
+                        "shift": sh_name,
+                        "arm": "CertGrip2",
+                        "seed_idx": s,
+                        "t_hold": 15.0,
+                        "n_events": 5,
+                        "sigma_real": sigma_real,
+                        "cal_pool": "id_v2",
+                        "cal_ids": list(range(500, 700)),
+                        "phys_cal_ids": list(range(500, 700)),
+                        "warmup_ids": list(range(500, 700)),
+                        "eval_ids": ev_ids,
+                        "prior_mode": args.prior_mode,
+                        "backbone": cfg_bb,
+                        "hierarchical_c": cfg_hc,
+                        "stratify_on": stratify_on,
+                        "target_probe_rate": target_probe_rate,
+                        "tau_u": tau_u_override,
+                        "model_path": cfg_model,
+                        "feature_caches": cfg_fcaches,
+                        "out_jsonl": str(out_dir / "raw" / f"w32_{reg_tag}_{cfg_tag}_s{s}.jsonl"),
                         "resume": args.resume,
                     })
 
@@ -637,6 +746,8 @@ def _stage_run_sim(args: argparse.Namespace) -> dict[str, Any]:
         "stage": args.stage,
         "sigma_real": sigma_real,
         "prior_mode": args.prior_mode,
+        "backbone": backbone,
+        "hierarchical_c": hierarchical_c,
         "stratify_on": stratify_on,
         "target_probe_rate": target_probe_rate,
         "tau_u_override": tau_u_override,
@@ -660,9 +771,10 @@ def build_parser() -> argparse.ArgumentParser:
             "run_shift_v2",
             "run_probe_pareto",
             "run_hold_ablation",
+            "run_w32_ablation",
         ],
     )
-    p.add_argument("--out-dir", default="results/v5_wave3_1")
+    p.add_argument("--out-dir", default="results/v5_wave3_2")
     p.add_argument("--cache-dir", default="results/v5_wave2/cache")
     p.add_argument("--device", default="cuda")
     p.add_argument("--seeds", default="0,1,2,3,4")
@@ -670,6 +782,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     p.add_argument("--sigma-real", type=float, default=None)
     p.add_argument("--prior-mode", choices=["vision", "synthetic"], default="vision")
+    p.add_argument("--backbone", choices=list(SUPPORTED_BACKBONES), default="resnet18")
+    p.add_argument("--hierarchical-c", type=float, default=0.0)
     p.add_argument("--target-probe-rate", type=float, default=0.50)
     p.add_argument("--tau-u", type=float, default=None)
     p.add_argument("--stratify-on", choices=["mu_vis", "mu_hat"], default="mu_vis")
@@ -697,8 +811,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     payload["timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     summary_path = out_dir / f"{args.stage}_summary.json"
-    summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(json.dumps(payload, indent=2))
+    summary_path.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+    print(json.dumps(payload, indent=2, allow_nan=False))
     return 0
 
 
